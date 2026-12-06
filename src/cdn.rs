@@ -38,6 +38,23 @@
 //! of `ssl_TrustedCerts.bdf` in system data `0100000000000800` of firmware
 //! 23.5.0, the console's own trust store. Host names are checked as well.
 //!
+//! # Switch 2 ([`Platform::Switch2`])
+//!
+//! The Switch 2's update servers are `sun.p01.lp1.d4c.srv.nintendo.net` and
+//! `atumn.p01.lp1.d4c.srv.nintendo.net` (kinnay's NintendoClients server
+//! list), with the same paths; its system update title is
+//! `0400000000000816` (ninupdates, `sys=bee`). They present a certificate
+//! for `*.p01.lp1.d4c.srv.nintendo.net` issued by "Nintendo Server CA G4
+//! v1" under "Nintendo Root CA G4", the only root accepted for them; the
+//! copy here (`cdn/nintendo_root_ca_g4.der`) is the one at `0x10CC` of the
+//! same Switch 1 trust store. In the TLS handshake they ask for a client
+//! certificate under the `Nintendo001CA*` CAs or "Nintendo Root CA G4",
+//! not the `NintendoNXCA*` CAs of Switch 1 consoles, so this mode offers
+//! the Switch 1 console's certificate where a Switch 2 would offer its
+//! own, with the Switch 1 user agent unchanged: what the servers make of
+//! that is the experiment. A Switch 2 meta content needs Switch 2 keys to
+//! decrypt.
+//!
 //! # What is checked
 //!
 //! Each meta content hashes to its content ID (the first half of its
@@ -81,14 +98,51 @@ use crate::{
 
 /// The environment of a retail console (`nsd`'s environment identifier).
 pub const ENVIRONMENT: &str = "lp1";
-const SUN: &str = "sun.hac.lp1.d4c.nintendo.net";
-const ATUMN: &str = "atumn.hac.lp1.d4c.nintendo.net";
-/// The system update title, whose meta names every title of a firmware.
-pub const SYSTEM_UPDATE_ID: u64 = 0x0100_0000_0000_0816;
 /// The system version the requests say the console runs: 23.5.0, revision
 /// 1.0, as system data `0100000000000809` of that firmware holds it.
 const RUNNING_VERSION: &str = "23.5.0-1.0";
 const NINTENDO_CLASS_2_CA_G3: &[u8] = include_bytes!("cdn/nintendo_class_2_ca_g3.der");
+const NINTENDO_ROOT_CA_G4: &[u8] = include_bytes!("cdn/nintendo_root_ca_g4.der");
+
+/// Whose update servers a [`Client`] asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Switch,
+    Switch2,
+}
+
+impl Platform {
+    fn sun(self) -> &'static str {
+        match self {
+            Self::Switch => "sun.hac.lp1.d4c.nintendo.net",
+            Self::Switch2 => "sun.p01.lp1.d4c.srv.nintendo.net",
+        }
+    }
+
+    fn atumn(self) -> &'static str {
+        match self {
+            Self::Switch => "atumn.hac.lp1.d4c.nintendo.net",
+            Self::Switch2 => "atumn.p01.lp1.d4c.srv.nintendo.net",
+        }
+    }
+
+    /// The system update title, whose meta names every title of a
+    /// firmware.
+    pub fn system_update_id(self) -> u64 {
+        match self {
+            Self::Switch => 0x0100_0000_0000_0816,
+            Self::Switch2 => 0x0400_0000_0000_0816,
+        }
+    }
+
+    /// The root the servers' certificates must chain to.
+    fn root(self) -> &'static [u8] {
+        match self {
+            Self::Switch => NINTENDO_CLASS_2_CA_G3,
+            Self::Switch2 => NINTENDO_ROOT_CA_G4,
+        }
+    }
+}
 
 /// Bytes of a content ID.
 type ContentId = [u8; 16];
@@ -307,16 +361,17 @@ fn content_meta(data: &[u8], keys: &KeySet, content: &str) -> Result<Vec<u8>, Cd
 /// The console as Nintendo's content delivery network knows it.
 pub struct Client {
     config: Arc<ClientConfig>,
+    platform: Platform,
     device_id: u64,
     user_agent: String,
 }
 
 impl Client {
-    pub fn new(identity: &ClientIdentity) -> Result<Self, CdnError> {
+    pub fn new(identity: &ClientIdentity, platform: Platform) -> Result<Self, CdnError> {
         let tls = |error: rustls::Error| CdnError::Tls(error.to_string());
         let mut roots = RootCertStore::empty();
         roots
-            .add(CertificateDer::from(NINTENDO_CLASS_2_CA_G3))
+            .add(CertificateDer::from(platform.root()))
             .map_err(tls)?;
         let key = identity
             .key
@@ -334,6 +389,7 @@ impl Client {
                 .map_err(tls)?;
         Ok(Self {
             config: Arc::new(config),
+            platform,
             device_id: identity.device_id,
             user_agent: format!(
                 "NintendoSDK Firmware/{RUNNING_VERSION} (platform:NX; did:{:016x}; eid:{ENVIRONMENT})",
@@ -394,11 +450,12 @@ impl Client {
     /// The title version of the newest system update, as `sun` answers a
     /// console asking whether there is one.
     pub fn latest_system_update(&self) -> Result<u32, CdnError> {
+        let sun = self.platform.sun();
         let path = format!("/v1/system_update_meta?device_id={:016x}", self.device_id);
-        let mut connection = self.connect(SUN);
+        let mut connection = self.connect(sun);
         let body = self.fetch(&mut connection, &path, Some("application/json"))?;
         let answer = |what| CdnError::Answer {
-            url: format!("https://{SUN}{path}"),
+            url: format!("https://{sun}{path}"),
             what,
         };
         let json: serde_json::Value =
@@ -407,7 +464,7 @@ impl Client {
         let id = meta["title_id"]
             .as_str()
             .and_then(|id| u64::from_str_radix(id, 16).ok());
-        if id != Some(SYSTEM_UPDATE_ID) {
+        if id != Some(self.platform.system_update_id()) {
             return Err(answer("no system update in system_update_metas[0]"));
         }
         meta["title_version"]
@@ -426,7 +483,11 @@ impl Client {
         id: u64,
         version: u32,
     ) -> Result<Vec<u8>, CdnError> {
-        let kind = if id == SYSTEM_UPDATE_ID { 's' } else { 'a' };
+        let kind = if id == self.platform.system_update_id() {
+            's'
+        } else {
+            'a'
+        };
         let path = format!(
             "/t/{kind}/{id:016x}/{version}?device_id={:016x}",
             self.device_id
@@ -436,7 +497,7 @@ impl Client {
             .header("x-nintendo-content-id")
             .and_then(parse_content_id)
             .ok_or_else(|| CdnError::Answer {
-                url: format!("https://{ATUMN}{path}"),
+                url: format!("https://{}{path}", connection.host()),
                 what: "no X-Nintendo-Content-ID",
             })?;
         let content = hex(&content_id);
@@ -496,7 +557,7 @@ impl Client {
         let size = connection
             .read_body(&response, &mut sink)
             .map_err(|error| CdnError::Request {
-                url: format!("https://{ATUMN}{path}"),
+                url: format!("https://{}{path}", connection.host()),
                 error,
             })?;
         sink.flush().map_err(file_error(&part))?;
@@ -533,10 +594,11 @@ impl Client {
             path: dir.to_owned(),
             error,
         })?;
-        let mut connection = self.connect(ATUMN);
-        let update = self.fetch_meta(&mut connection, keys, dir, SYSTEM_UPDATE_ID, version)?;
+        let system_update_id = self.platform.system_update_id();
+        let mut connection = self.connect(self.platform.atumn());
+        let update = self.fetch_meta(&mut connection, keys, dir, system_update_id, version)?;
         progress(Progress::Title {
-            id: SYSTEM_UPDATE_ID,
+            id: system_update_id,
             version,
         });
         let titles: Vec<_> = PackagedContentMeta::parse(&update)
@@ -566,7 +628,7 @@ impl Client {
         thread::scope(|scope| {
             for _ in 0..jobs.get().min(contents.len()) {
                 scope.spawn(|| {
-                    let mut connection = self.connect(ATUMN);
+                    let mut connection = self.connect(self.platform.atumn());
                     while failure.lock().unwrap().is_none() {
                         let Some((hash, info)) = contents.get(next.fetch_add(1, Ordering::Relaxed))
                         else {

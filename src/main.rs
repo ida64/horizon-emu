@@ -64,7 +64,7 @@ usage: horizon-emu info <kernel.elf>
        horizon-emu patch-prodinfo <image file> --keys FILE [--wlan-mac MAC]
        horizon-emu format-sd <new image file> --size SIZE [--add HOST=CARD ...]
        horizon-emu download-firmware <dir> --keys FILE --prodinfo FILE
-                   [--version VERSION] [--jobs N]
+                   [--version VERSION] [--jobs N] [--switch2]
        horizon-emu install-nsp <image file> --keys FILE <nsp> ...
 
 <kernel.elf> is the package2 kernel wrapped as an ELF (see pkg2elf.py).
@@ -131,6 +131,11 @@ checked against its content ID or record first: the directory
 format-emmc --firmware takes. Contents already there complete are kept,
 so an interrupted run can be repeated; N contents are fetched at a time
 (default 4).
+
+--switch2 asks the Switch 2's update servers for the Switch 2's system
+update (0400000000000816) instead, still as the Switch 1 console whose
+calibration data is given: they ask for a Switch 2 client certificate, and
+a Switch 2 meta content needs Switch 2 keys, so this is an experiment.
 
 install-nsp installs the titles of each NSP onto the eMMC user area
 image of a console that has started once and is stopped, as its own
@@ -910,8 +915,13 @@ fn install_nsp(path: &str, flags: &[String]) -> Result<(), String> {
 fn download_firmware(dir: &str, flags: &[String]) -> Result<(), String> {
     const DEFAULT_JOBS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
     let (mut keys, mut prodinfo, mut version, mut jobs) = (None, None, None, DEFAULT_JOBS);
+    let mut platform = cdn::Platform::Switch;
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
+        if flag == "--switch2" {
+            platform = cdn::Platform::Switch2;
+            continue;
+        }
         let value = flags.next().ok_or_else(usage)?;
         match flag.as_str() {
             "--keys" => keys = Some(value),
@@ -936,7 +946,7 @@ fn download_firmware(dir: &str, flags: &[String]) -> Result<(), String> {
     let calibration = std::fs::read(prodinfo).map_err(|error| format!("{prodinfo}: {error}"))?;
     let identity = nand::calibration::client_identity(&calibration, &keys)
         .map_err(|error| format!("{prodinfo}: {error}"))?;
-    let client = cdn::Client::new(&identity).map_err(|error| error.to_string())?;
+    let client = cdn::Client::new(&identity, platform).map_err(|error| error.to_string())?;
     let version = match version {
         Some(version) => version,
         None => client
