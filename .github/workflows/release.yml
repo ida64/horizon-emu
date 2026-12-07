@@ -1,0 +1,45 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # audiopus_sys links Homebrew's Opus through pkg-config; without it the
+      # crate's bundled CMake build of Opus fails.
+      - run: brew install opus pkgconf
+      - name: Tag matches Cargo.toml
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          test "v$version" = "$GITHUB_REF_NAME" || {
+            echo "tag $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
+      - run: cargo build --locked --release
+      # Hypervisor.framework refuses an executable without this entitlement.
+      - run: codesign --sign - --force --entitlements tools/hypervisor.entitlements target/release/horizon-emu
+      - name: Package
+        run: |
+          name=horizon-emu-$GITHUB_REF_NAME-aarch64-apple-darwin
+          mkdir "$name"
+          cp target/release/horizon-emu "$name"/
+          tar -czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 0.y.z and versions with a pre-release part (-rc.1) are pre-releases.
+          flags=(--verify-tag --generate-notes)
+          if [[ $GITHUB_REF_NAME == v0.* || $GITHUB_REF_NAME == *-* ]]; then flags+=(--prerelease); fi
+          name=horizon-emu-$GITHUB_REF_NAME-aarch64-apple-darwin
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" "$name.tar.gz" "$name.tar.gz.sha256"
