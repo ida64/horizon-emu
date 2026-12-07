@@ -4,10 +4,6 @@
 
 Horizon Emu runs the unmodified Horizon kernel at EL1 and its processes at EL0 on the host CPU through Hypervisor.framework.
 
-<p align="center">
-  <img src="docs/screenshots.gif" width="100%" alt="Horizon Emu booting firmware 23.5.0, setting up a user, and running Minecraft" />
-</p>
-
 <img width="1920" height="566" alt="image" src="https://github.com/user-attachments/assets/7649d69e-723b-4790-9438-7fda2e36cf5d" />
 
 ## Features
