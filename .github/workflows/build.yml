@@ -16,5 +16,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # audiopus_sys links Homebrew's Opus through pkg-config; without it the
+      # crate's bundled CMake build of Opus fails.
+      - run: brew install opus pkgconf
       - run: cargo build --locked --all-targets
       - run: cargo build --locked --release
