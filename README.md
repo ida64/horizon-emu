@@ -4,6 +4,12 @@
 
 Horizon Emu runs the unmodified Horizon kernel at EL1 and its processes at EL0 on the host CPU through Hypervisor.framework.
 
+<img width="1918" height="1080" alt="image" src="https://github.com/user-attachments/assets/71ff4e38-9f68-4987-9331-8e15fcee0a8b" />
+<img width="1915" height="1080" alt="image" src="https://github.com/user-attachments/assets/0c67abe7-e51d-4983-b924-587ffbd03350" />
+<img width="1919" height="1080" alt="image" src="https://github.com/user-attachments/assets/d961d569-2a38-4bdf-823e-202cd5b0c963" />
+<img width="1918" height="1078" alt="image" src="https://github.com/user-attachments/assets/895263d0-6c38-478d-b282-102088cb7ee3" />
+
+
 ## Features
 
 - **CPU:** native ARM64 under Hypervisor.framework, with breakpoints and single-step the guest can't see
