@@ -72,8 +72,9 @@ const KEYS: [(Key, Button); 18] = [
 /// The key that holds the console's power button.
 const POWER_KEY: Key = Key::P;
 
-/// The key that slides the Joy-Con onto the rails or off.
-const RAILS_KEY: Key = Key::Backquote;
+/// The key that slides the Joy-Con onto the rails or off. Not the backtick:
+/// minifb's macOS key table has no entry for it (keycode 0x32 is unknown).
+const RAILS_KEY: Key = Key::Tab;
 
 /// Which keys push which stick: up, down, left, right.
 const STICK_KEYS: [(Stick, [Key; 4]); 2] = [

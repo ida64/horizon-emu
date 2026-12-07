@@ -408,7 +408,7 @@ impl Bound {
 
 /// The host's gamepads, as [`HostPads::poll`] last found them. It belongs
 /// to the main thread, whose run loop the framework finds controllers on
-/// (the module's text): the thread of the emulator's window, or the UI's.
+/// (the module's text): the thread of the emulator's window.
 pub struct HostPads {
     bound: Vec<Bound>,
     /// Whether each change of what a controller reads is told.
