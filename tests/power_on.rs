@@ -7,19 +7,20 @@
 //! restarts the BPMP at the NX bootloader; the bootloader checks the
 //! hardware, releases CPU-cluster core 0 at the secure monitor, reads the
 //! GPT and BCPKG2, initialises DRAM, loads package2 and halts the BPMP.
-//! Core 0's part is the secure monitor's high-level emulated cold boot,
-//! which runs here on a thread of its own exactly as the machine runs it,
-//! and ends with the kernel placed in DRAM and core 0's entry: the point
-//! where a machine would start its first vCPU.
+//! Core 0's part is the secure monitor's own code on the EL3 interpreter
+//! ([`horizon_emu::el3`]), which runs here on a thread of its own as the
+//! machine runs it, and ends with the kernel placed in DRAM and core 0's
+//! exception return to it: the point where a machine would enter the
+//! kernel on its vCPU.
 //!
 //! The kernel does not run here; the harness then does what its sleep
 //! leaves the monitor to do: with the SoC as the kernel's drivers leave it
-//! for sleep, `CPU_SUSPEND` on core 0. The monitor (high-level emulated)
-//! saves TZRAM and restarts the BPMP on its own SC7 stub, which puts the
-//! SoC into SC7; a wake comes at once, the boot ROM's warm path starts the
-//! warmboot firmware on the BPMP, which releases core 0 at the monitor's
-//! resume vector, and the monitor's resume gives core 0 back to the kernel
-//! where it asked.
+//! for sleep, `CPU_SUSPEND` on core 0. The monitor saves TZRAM and
+//! restarts the BPMP on its own SC7 stub, which puts the SoC into SC7; a
+//! wake comes at once, the boot ROM's warm path starts the warmboot
+//! firmware on the BPMP, which releases core 0 at the monitor's resume
+//! vector, and the monitor's resume gives core 0 back to the kernel where
+//! it asked.
 //!
 //! The test records each stage of that chain as it is reached. It fails
 //! if any stage up to [`REACHED`], the furthest the emulated chain is known
@@ -46,28 +47,24 @@ use std::{
 };
 
 use horizon_emu::{
+    arm64::SysReg,
     boot::{BootParams, CORE_COUNT, DRAM_BASE},
     bootrom,
     bus::{Access, Bus},
     clock::GuestClock,
-    gic::Gic,
+    el3,
+    gic::{self, Gic},
     image::KernelImage,
     keys::KeySet,
     machine::{Bpmp, Env, PowerDomain, PowerOn, Slice, WarmStart, warm_start},
     memory::GuestRam,
     nand::{self, boot_images::BootImages},
     secmon::{
-        ColdBootContext, KERNEL_SMC, Released, SLEEP_REQUIREMENTS, SecureMonitor, SmcEffect,
-        function, sc7::RESUME_ENTRY,
+        KERNEL_SMC, SLEEP_REQUIREMENTS,
+        firmware::{Cluster, Context, View},
+        function,
     },
-    soc::{
-        BootBlocks, Soc,
-        emmc::EmmcImages,
-        flow::CopStatus,
-        irom::RomImage,
-        mc::{self, DeviceMemory},
-        medium::ImageFile,
-    },
+    soc::{BootBlocks, Soc, emmc::EmmcImages, flow::CopStatus, irom::RomImage, medium::ImageFile},
 };
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../");
@@ -288,6 +285,59 @@ impl Outcome {
     }
 }
 
+/// The kernel's side of core 0, which nothing runs here: its system
+/// registers hold what the monitor writes (the OS lock set, as after a
+/// cold reset), its SIMD registers start zero.
+struct Lower<'a> {
+    system: std::collections::HashMap<u16, u64>,
+    simd: [u128; 32],
+    stop: &'a AtomicBool,
+}
+
+const OSLSR_EL1: SysReg = SysReg::new(2, 0, 1, 1, 4);
+
+impl<'a> Lower<'a> {
+    fn new(stop: &'a AtomicBool) -> Self {
+        Self {
+            system: [(OSLSR_EL1.0, 2)].into(),
+            simd: [0; 32],
+            stop,
+        }
+    }
+}
+
+impl Context for Lower<'_> {
+    fn read_system_register(&mut self, register: SysReg) -> Option<u64> {
+        Some(self.system.get(&register.0).copied().unwrap_or(0))
+    }
+
+    fn write_system_register(&mut self, register: SysReg, value: u64) -> Option<()> {
+        if register == SysReg::OSLAR_EL1 {
+            self.system.insert(OSLSR_EL1.0, (value & 1) << 1);
+        }
+        self.system.insert(register.0, value);
+        Some(())
+    }
+
+    fn simd_register(&mut self, index: u8) -> u128 {
+        self.simd[usize::from(index)]
+    }
+
+    fn set_simd_register(&mut self, index: u8, value: u128) {
+        self.simd[usize::from(index)] = value;
+    }
+
+    fn idle(&mut self) {
+        thread::sleep(Duration::from_micros(50));
+    }
+
+    fn signal(&self, _core: usize) {}
+
+    fn stop_requested(&mut self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+}
+
 /// The chain with the boot ROM high-level emulated, or with `rom`, a dump
 /// of it, run on the BPMP from its reset.
 fn power_on(rom: Option<RomImage>) -> Outcome {
@@ -320,8 +370,8 @@ fn power_on(rom: Option<RomImage>) -> Outcome {
         }
     };
 
-    // The machine of `Machine::new` with `power_on`, without the VM and the
-    // CPU cluster's devices only its cores reach.
+    // The machine of `Machine::new` with `power_on`, without the VM; the
+    // secure monitor runs on core 0 in the EL3 interpreter.
     let params = BootParams::default();
     let ram = Arc::new(GuestRam::new(DRAM_BASE, params.dram.bytes() as usize).unwrap());
     let gic = Arc::new(Gic::new(CORE_COUNT, Box::new(|_| {})));
@@ -338,6 +388,18 @@ fn power_on(rom: Option<RomImage>) -> Outcome {
         &mut bus,
     )
     .expect("the SoC builds on these images");
+    bus.map(
+        "interrupt distributor",
+        gic::DISTRIBUTOR_BASE,
+        gic::DISTRIBUTOR_SIZE,
+        Box::new(gic::Distributor(Arc::clone(&gic))),
+    );
+    bus.map(
+        "interrupt CPU interface",
+        gic::CPU_INTERFACE_BASE,
+        gic::CPU_INTERFACE_SIZE,
+        Box::new(gic::CpuInterface(Arc::clone(&gic))),
+    );
     let bus = Arc::new(bus);
     let bpmp = Bpmp::power_on(&power_on, &soc, &bus, &keys).expect("the hand-off applies");
     let blocks = soc
@@ -348,8 +410,6 @@ fn power_on(rom: Option<RomImage>) -> Outcome {
     // As `Machine::new` powered on: the interrupt controller out of reset,
     // for the monitor to set up.
     gic.reset();
-    let monitor = SecureMonitor::new(&params, keys);
-    monitor.attach_gic(Arc::clone(&gic));
     let wake = WakesAtOnce {
         soc: &soc,
         bus: &bus,
@@ -371,13 +431,36 @@ fn power_on(rom: Option<RomImage>) -> Outcome {
         progress.reach(Stage::BootRomHandoff, &clock);
     }
     let stop = AtomicBool::new(false);
-    // What core 0's thread came to: the cold boot, then the resume.
-    let core0 = Mutex::new(None::<Result<(), String>>);
+    let cluster = Cluster::default();
+    // Core 0's EL3 side, from one run in the monitor to the next.
+    let cpu = Mutex::new(el3::Core::new());
+    // What core 0's last run in the monitor came to.
+    let core0 = Mutex::new(None::<Result<Stage, String>>);
     let started = Instant::now();
     let mut stopped = None;
     thread::scope(|scope| {
         scope.spawn(|| soc.keep_time(&stop));
-        let mut released = false;
+        let run_core0 = |step: Step| {
+            let (cpu, core0, cluster, kernel, stop) = (&cpu, &core0, &cluster, &kernel, &stop);
+            let (ram, bus, gic, sb, flow, pmc) =
+                (&ram, &bus, &gic, &blocks.sb, &blocks.flow, &soc.pmc);
+            scope.spawn(move || {
+                let mut view = View {
+                    core: 0,
+                    ram,
+                    bus,
+                    gic,
+                    sb,
+                    flow,
+                    pmc,
+                    cluster,
+                    context: Lower::new(stop),
+                };
+                let result = monitor_step(step, &mut cpu.lock().unwrap(), &mut view, kernel);
+                *core0.lock().unwrap() = Some(result);
+            });
+        };
+        let (mut released, mut suspending) = (false, false);
         while stopped.is_none() {
             if started.elapsed() > DEADLINE {
                 stopped = Some(format!("no further stage within {DEADLINE:?} of host time"));
@@ -385,19 +468,24 @@ fn power_on(rom: Option<RomImage>) -> Outcome {
             }
             let finished = core0.lock().unwrap().take();
             match finished {
-                Some(Ok(())) if progress.has(Stage::KernelResumed) => break,
-                Some(Ok(())) => {
-                    // The monitor went on only once the BPMP halted; the
-                    // halt may have come after the BPMP's last slice.
-                    if blocks.flow.cop_status(false, false) != CopStatus::Running {
-                        progress.reach(Stage::BpmpHalted, &clock);
-                    }
-                    match suspend(&soc, &bus, &ram, &monitor) {
-                        Ok(()) => progress.reach(Stage::SystemSuspend, &clock),
-                        Err(error) => {
-                            stopped = Some(error);
-                            break;
+                Some(Ok(stage)) => {
+                    progress.reach(stage, &clock);
+                    match stage {
+                        Stage::KernelResumed => break,
+                        Stage::KernelEntry => {
+                            // The monitor went on only once the BPMP halted;
+                            // the halt may have come after its last slice.
+                            if blocks.flow.cop_status(false, false) != CopStatus::Running {
+                                progress.reach(Stage::BpmpHalted, &clock);
+                            }
+                            if let Err(error) = prepare_sleep(&bus) {
+                                stopped = Some(error);
+                                break;
+                            }
+                            suspending = true;
+                            run_core0(Step::Suspend);
                         }
+                        _ => {}
                     }
                 }
                 Some(Err(error)) => {
@@ -442,9 +530,7 @@ fn power_on(rom: Option<RomImage>) -> Outcome {
             match slice {
                 Slice::Ran | Slice::Halted(CopStatus::Running) => {}
                 Slice::Paused | Slice::Held => thread::sleep(Duration::from_millis(1)),
-                Slice::PoweredDown if progress.has(Stage::SystemSuspend) => {
-                    progress.reach(Stage::Sc7, &clock)
-                }
+                Slice::PoweredDown if suspending => progress.reach(Stage::Sc7, &clock),
                 Slice::PoweredDown | Slice::Asleep => {
                     stopped = Some("the SoC entered SC7 before the kernel asked to sleep".into());
                 }
@@ -465,30 +551,15 @@ fn power_on(rom: Option<RomImage>) -> Outcome {
                         _ => thread::sleep(Duration::from_millis(1)),
                     }
                 }
-                Slice::Released(entry) if progress.has(Stage::Warmboot) => {
+                Slice::Released { core: 0, entry } if progress.has(Stage::Warmboot) => {
                     if entry != RESUME_ENTRY {
                         stopped = Some(format!("core 0 released at {entry:#x} after SC7"));
                         continue;
                     }
                     progress.reach(Stage::Cpu0Resumed, &clock);
-                    let (progress, monitor, core0) = (&progress, &monitor, &core0);
-                    let (ram, iram, bus, clock, stop) = (&ram, &blocks.iram, &bus, &clock, &stop);
-                    scope.spawn(move || {
-                        let context = ColdBootContext { ram, iram, bus };
-                        let result = match monitor.core0_released(entry, context, stop) {
-                            Ok(Released::Resume(resumed))
-                                if resumed.pc == SUSPEND_ENTRY && resumed.x0 == SUSPEND_CONTEXT =>
-                            {
-                                progress.reach(Stage::KernelResumed, clock);
-                                Ok(())
-                            }
-                            Ok(released) => Err(format!("the resume came to {released:?}")),
-                            Err(error) => Err(error.to_string()),
-                        };
-                        *core0.lock().unwrap() = Some(result);
-                    });
+                    run_core0(Step::Resume);
                 }
-                Slice::Released(entry) => {
+                Slice::Released { core: 0, entry } => {
                     if released {
                         stopped = Some(format!("core 0 released a second time, at {entry:#x}"));
                         continue;
@@ -499,33 +570,12 @@ fn power_on(rom: Option<RomImage>) -> Outcome {
                         continue;
                     }
                     progress.reach(Stage::Cpu0Released, &clock);
-                    let (progress, monitor, core0) = (&progress, &monitor, &core0);
-                    let (ram, iram, bus, clock, stop, kernel) =
-                        (&ram, &blocks.iram, &bus, &clock, &stop, &kernel);
-                    scope.spawn(move || {
-                        let context = ColdBootContext { ram, iram, bus };
-                        let result = monitor
-                            .cold_boot(entry, context, stop)
-                            .map_err(|error| error.to_string())
-                            .and_then(|placed| {
-                                if placed.kernel.load_address() != kernel.load_address()
-                                    || placed.kernel.bytes() != kernel.bytes()
-                                {
-                                    return Err("the kernel package2 holds is not \
-                                                fw_kernel/kernel_normal.elf"
-                                        .into());
-                                }
-                                if placed.entry.pc != kernel.load_address() {
-                                    return Err(format!(
-                                        "core 0 enters the kernel at {:#x}, not its first byte",
-                                        placed.entry.pc
-                                    ));
-                                }
-                                progress.reach(Stage::KernelEntry, clock);
-                                Ok(())
-                            });
-                        *core0.lock().unwrap() = Some(result);
-                    });
+                    run_core0(Step::ColdBoot);
+                }
+                Slice::Released { core, entry } => {
+                    stopped = Some(format!(
+                        "core {core} released at {entry:#x}, which only the kernel asks for"
+                    ));
                 }
                 Slice::Fault(fault) => stopped = Some(format!("BPMP: {fault}")),
             }
@@ -545,22 +595,99 @@ fn power_on(rom: Option<RomImage>) -> Outcome {
 /// `warmboot-research` §6).
 const WARMBOOT_ENTRY: u32 = 0x4001_0240;
 
+/// Where the warmboot firmware releases core 0 after SC7: the monitor's
+/// resume vector in TZRAM, which it leaves in `SECURE_SCRATCH34` for it.
+const RESUME_ENTRY: u64 = 0x7C01_2800;
+
 /// The kernel's `CPU_SUSPEND`: the power state its sleep handler passes
 /// (SC7, as the monitor requires), and where and with what it asks to
 /// resume. The kernel does not run here, so no code of its is at the
-/// entry; the monitor only hands it back.
+/// entry; the monitor only hands it back. The call is made as from EL1h
+/// with every interrupt masked, at an address of the kernel's.
 const SUSPEND_POWER_STATE: u64 = 0x0201_001B;
 const SUSPEND_ENTRY: u64 = 0x8000_1000;
 const SUSPEND_CONTEXT: u64 = 0x8000_2000;
+const SUSPEND_CALL: u64 = 0x8000_0F00;
+const KERNEL_PSTATE: u64 = 0x3C5;
 
-/// The SoC as the kernel leaves it for sleep (what the monitor checks,
-/// [`SLEEP_REQUIREMENTS`]), then the kernel's `CPU_SUSPEND` on core 0.
-fn suspend(
-    soc: &Soc,
-    bus: &Bus,
-    ram: &Arc<GuestRam>,
-    monitor: &SecureMonitor,
-) -> Result<(), String> {
+/// What core 0 runs in the monitor next.
+#[derive(Clone, Copy)]
+enum Step {
+    /// From its release by the NX bootloader to the kernel's entry.
+    ColdBoot,
+    /// The kernel's `CPU_SUSPEND`, until the core powers off.
+    Suspend,
+    /// From its release by the warmboot firmware back to the kernel.
+    Resume,
+}
+
+/// Runs `step` on core 0 in the monitor; the stage it reaches.
+fn monitor_step(
+    step: Step,
+    cpu: &mut el3::Core,
+    view: &mut View<'_, Lower<'_>>,
+    kernel: &KernelImage,
+) -> Result<Stage, String> {
+    let to_kernel =
+        |cpu: &mut el3::Core, view: &mut View<'_, Lower<'_>>, what: &str| match cpu.run(view) {
+            el3::Exit::Lower if cpu.spsr() & 0xF == 0b0101 => Ok(()),
+            el3::Exit::Lower => Err(format!(
+                "{what}: the monitor returns with SPSR {:#x}, not to EL1h",
+                cpu.spsr()
+            )),
+            exit => Err(format!("{what} came to {exit:?}")),
+        };
+    match step {
+        Step::ColdBoot => {
+            cpu.reset(view, true)?;
+            to_kernel(cpu, view, "the cold boot")?;
+            if cpu.elr() != kernel.load_address() {
+                return Err(format!(
+                    "core 0 enters the kernel at {:#x}, not its first byte",
+                    cpu.elr()
+                ));
+            }
+            let mut placed = vec![0; kernel.bytes().len()];
+            view.ram.read(kernel.load_address(), &mut placed).unwrap();
+            if placed != kernel.bytes() {
+                return Err("the kernel package2 holds is not fw_kernel/kernel_normal.elf".into());
+            }
+            Ok(Stage::KernelEntry)
+        }
+        Step::Suspend => {
+            cpu.x = [0; 31];
+            cpu.x[..4].copy_from_slice(&[
+                function::CPU_SUSPEND.into(),
+                SUSPEND_POWER_STATE,
+                SUSPEND_ENTRY,
+                SUSPEND_CONTEXT,
+            ]);
+            let syndrome = el3::Core::smc_syndrome(KERNEL_SMC);
+            cpu.take_from_lower(view, syndrome, SUSPEND_CALL + 4, KERNEL_PSTATE);
+            match cpu.run(view) {
+                el3::Exit::PoweredDown => Ok(Stage::SystemSuspend),
+                exit => Err(format!("CPU_SUSPEND came to {exit:?} (X0 {:#x})", cpu.x[0])),
+            }
+        }
+        Step::Resume => {
+            // Power-gated in its suspend: a cold reset.
+            cpu.reset(view, true)?;
+            to_kernel(cpu, view, "the resume")?;
+            if (cpu.elr(), cpu.x[0]) != (SUSPEND_ENTRY, SUSPEND_CONTEXT) {
+                return Err(format!(
+                    "the resume enters the kernel at {:#x} with X0 {:#x}",
+                    cpu.elr(),
+                    cpu.x[0]
+                ));
+            }
+            Ok(Stage::KernelResumed)
+        }
+    }
+}
+
+/// The SoC as the kernel leaves it for sleep: what the monitor checks
+/// ([`SLEEP_REQUIREMENTS`]).
+fn prepare_sleep(bus: &Bus) -> Result<(), String> {
     for (register, mask, required, what) in SLEEP_REQUIREMENTS {
         let Access::Done(value) = bus.read(0, register, 4) else {
             return Err(format!("{register:#x} ({what}) cannot be read"));
@@ -575,21 +702,7 @@ fn suspend(
             return Err(format!("{register:#x} ({what}) cannot be set for sleep"));
         }
     }
-    let engine = DeviceMemory::new(&soc.mc, ram, mc::SMMU_SE_ASID);
-    let mut x = [0; 8];
-    x[..4].copy_from_slice(&[
-        function::CPU_SUSPEND.into(),
-        SUSPEND_POWER_STATE,
-        SUSPEND_ENTRY,
-        SUSPEND_CONTEXT,
-    ]);
-    match monitor.call(0, KERNEL_SMC, &mut x, bus, &engine) {
-        SmcEffect::SystemSuspend => Ok(()),
-        effect => Err(format!(
-            "CPU_SUSPEND came to {effect:?}; notes: {:?}",
-            soc.notes.take()
-        )),
-    }
+    Ok(())
 }
 
 /// The harness's SC7: the wake comes at once (the console's would be the

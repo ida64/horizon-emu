@@ -7,10 +7,9 @@
 //! `warmboot-research` §4). The CPU cluster's non-secure world cannot reach
 //! it ([`super::apb_security`]); the security engine and the BPMP can.
 //!
-//! What the high-level emulated monitor keeps here is documented in
-//! [`crate::secmon::cold_boot`]. Contents at power-on are not documented;
-//! here they start as zeroes \[assumption: everything read is written
-//! first\].
+//! In a machine powered on, the secure monitor's own code keeps here what
+//! the console's does. Contents at power-on are not documented; here they
+//! start as zeroes \[assumption: everything read is written first\].
 
 use std::sync::Mutex;
 

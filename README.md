@@ -9,7 +9,7 @@ Horizon Emu runs the unmodified Horizon kernel at EL1 and its processes at EL0 o
 ## Features
 
 - **CPU:** native ARM64 under Hypervisor.framework, with breakpoints and single-step the guest can't see
-- **Boot:** HLE boot ROM or a real ROM dump on the BPMP; secure monitor cold boot and sleep/wake
+- **Boot:** HLE boot ROM or a real ROM dump on the BPMP; the console's own secure monitor on an EL3 interpreter, cold boot and sleep/wake
 - **GPU:** GM20B front end and Maxwell B engines; shaders translated to Metal, with a software rasterizer fallback
 - **Media:** H.264 decode/encode through VideoToolbox, Opus audio
 - **Storage:** eMMC, microSD, NCA/NSP/RomFS/FAT/saves

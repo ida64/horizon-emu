@@ -36,12 +36,10 @@
 //!
 //! \[assumption\] Once `NS_RST_VEC_WR_DIS` is set, writes of the reset
 //! vector by non-secure masters are dropped, as the name says; the BPMP
-//! counts as secure (it sets the lock, and the secure monitor rewrites the
-//! vector later), the CPU cluster's cores here run only non-secure
-//! software (the monitor is high-level emulated), so their writes are the
-//! ones dropped. \[assumption\] The lock bits are sticky until reset:
-//! writing zero does not clear them. Writes that set other `SB_CSR` bits,
-//! and writes of the read-only registers above, are refused.
+//! and the secure monitor's accesses ([`crate::bus::SECURE`]) are Secure
+//! and the kernel's are not. \[assumption\] The lock bits are sticky until
+//! reset: writing zero does not clear them. Writes that set other `SB_CSR`
+//! bits, and writes of the read-only registers above, are refused.
 
 use std::sync::{
     Arc, Mutex,
@@ -52,7 +50,6 @@ use serde::{Deserialize, Serialize};
 
 use super::regs::word;
 use crate::{
-    boot::CORE_COUNT,
     bus::MmioDevice,
     snapshot::{Snapshot, SnapshotError, decode, encode},
 };
@@ -188,7 +185,7 @@ impl MmioDevice for Sb {
         let value = value as u32;
         let mut state = self.state.lock().unwrap();
         let offset = word(offset, size)?;
-        let non_secure = core < CORE_COUNT;
+        let non_secure = !crate::bus::master(core).1;
         let locked = state.csr & CSR_NS_RST_VEC_WR_DIS != 0;
         match offset {
             CSR if value & !(CSR_NS_RST_VEC_WR_DIS | CSR_PIROM_DISABLE) == 0 => state.csr |= value,
@@ -226,7 +223,7 @@ impl Snapshot for Sb {
 mod tests {
     use super::*;
 
-    const BPMP: usize = CORE_COUNT;
+    const BPMP: usize = crate::boot::CORE_COUNT;
 
     fn after_rom() -> Sb {
         let sb = Sb::new();

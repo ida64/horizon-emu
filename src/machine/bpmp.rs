@@ -34,14 +34,15 @@
 //!   it starts again at `EVP_COP_RESET_VECTOR` in ARM state
 //!   ([`crate::soc::BootSignals`]), the way the TSEC's firmware hands the
 //!   BPMP to the NX bootloader \[inference, `pkg1-research` §5.4\];
-//! * the release of CPU-cluster core 0 by the clock and reset controller
-//!   ([`crate::soc::car::Car::on_cpu0_released`]). Core 0 runs only if its
-//!   power partitions are on (PMC `PWRGATE_STATUS` bits 0 CRAIL, 14 CE0,
-//!   15 C0NC, Linux `tegra210` power-gate table) and the secure boot
-//!   registers give an AArch64 reset vector; the vector is handed to the
-//!   release callback, which in the machine is the high-level emulated
-//!   secure monitor's cold boot or SC7 resume on a thread of core 0's own.
-//!   Anything else (an unpowered core, a start in AArch32) is refused;
+//! * the release of a CPU-cluster core by the clock and reset controller
+//!   ([`crate::soc::car::Car::on_cpu_released`]). A core runs only if its
+//!   power partitions are on (PMC `PWRGATE_STATUS` bits 0 CRAIL, 15 C0NC
+//!   and its own, 14 CE0 for core 0, Linux `tegra210` power-gate table)
+//!   and the secure boot registers give an AArch64 reset vector; the core
+//!   and the vector are handed to the release callback, which in the
+//!   machine starts the core on a thread of its own, in the secure
+//!   monitor's code from that vector ([`crate::el3`]). Anything else (an
+//!   unpowered core, a start in AArch32) is refused;
 //! * the SoC entering SC7 (PMC `DPD_ENABLE` bit 0), and while it is in SC7,
 //!   the wake (see below).
 //!
@@ -60,9 +61,9 @@
 //! (checked under the core's lock before each slice), so the [`Snapshot`]
 //! of [`Bpmp`] and of every device is consistent once the clock stands.
 //! SC7 entry and exit happen inside one slice, so a snapshot sees the SoC
-//! before, in, or after SC7, never between. Refused: a snapshot while core
-//! 0 is being started, when the monitor's high-level emulated cold boot or
-//! resume runs on core 0's thread and its state is in that thread.
+//! before, in, or after SC7, never between. Refused: a snapshot while a
+//! CPU-cluster core is being started, between its release and its thread
+//! taking it up.
 //!
 //! # SC7
 //!
@@ -83,11 +84,11 @@
 //!   writes the AArch64 reset vector again), the CPU cluster's resets in
 //!   the clock and reset controller (`RST_CPUG_CMPLX` asserted again, so
 //!   the warmboot's release is a release), MSELECT (back in reset: it
-//!   loses its settings), `MC_SECURITY_CFG3` (0 after reset: how the
+//!   loses its settings), the SMMU's address spaces
+//!   ([`mc::smmu_power_lost_writes`]), `MC_SECURITY_CFG3` (0 after reset: how the
 //!   monitor learns the SoC lost power), and the CPU cluster's interrupt
 //!   controller ([`PowerDomain::power_lost`]; the monitor's resume sets
-//!   its Secure side up again and the kernel restores its own,
-//!   [`crate::secmon::setup`]);
+//!   its Secure side up again and the kernel restores its own);
 //! * in a machine that runs the ROM itself, also what only the ROM sets
 //!   up again: the fuse block's driver and key hiding, the patch unit,
 //!   USB1 and the security engine ([`crate::soc::Soc::enter_sc7`]);
@@ -122,7 +123,7 @@ use std::{
     panic::{self, AssertUnwindSafe},
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread,
     time::Duration,
@@ -132,7 +133,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{CoreReport, CoreStop, Machine, Session, Start};
 use crate::{
-    boot::{CORE_COUNT, CoreEntry, DRAM_BASE},
+    boot::{CORE_COUNT, DRAM_BASE},
     bootrom::{self, BootRomHandoff, Fuses, RegisterBits},
     bpmp::{Arm7, Assist, BpmpBus, BusError, Exception},
     bus::{Access, Bus},
@@ -140,7 +141,6 @@ use crate::{
     image::KernelImage,
     keys::{Key, KeySet},
     memory::GuestRam,
-    secmon::{ColdBootContext, Released},
     snapshot::{Snapshot, SnapshotError, decode, encode},
     soc::{
         BootBlocks, BootSignals, Notes, Soc, car,
@@ -188,16 +188,12 @@ const BELOW_IROM: Range<u32> = VECTORS.end..IROM.start;
 const GIC: Range<u32> = 0x5004_1000..0x5004_3000;
 const IRAM: Range<u32> = iram::BASE as u32..(iram::BASE + iram::SIZE) as u32;
 
-/// `PWRGATE_STATUS` bits of what core 0 needs powered: CRAIL (0), CE0
-/// (14), C0NC (15).
-const CPU0_PARTITIONS: u32 = 1 << 0 | 1 << 14 | 1 << 15;
-
-/// `SCTLR_EL1` as the 23.5.0 secure monitor leaves it when it enters the
-/// kernel (SecmonColdBoot's reading of the monitor's EL1 set-up): MMU and
-/// caches off, the RES1 bits and the EL0 controls it sets. A machine
-/// powered on enters the kernel with it instead of
-/// [`crate::boot::ENTRY_SCTLR_EL1`].
-pub(super) const MONITOR_SCTLR_EL1: u64 = 0x00C5_0838;
+/// `PWRGATE_STATUS` bits of what core `core` needs powered: the CPU rail,
+/// the cluster's non-CPU part and its own partition (CRAIL, C0NC and CE0
+/// for core 0, Linux `tegra210` power-gate table).
+fn cpu_partitions(core: usize) -> u32 {
+    1 << pmc::PARTITION_CRAIL | 1 << pmc::PARTITION_C0NC | 1 << pmc::CPU_PARTITIONS[core]
+}
 
 /// Why IRAM holds nothing established after SC7.
 const IRAM_LOST: &str = "IRAM lost power in SC7";
@@ -278,10 +274,10 @@ pub struct Bpmp {
     /// The fuses the boot ROM's warm path reads; `None` for a core not
     /// started from the ROM's hand-off.
     fuses: Option<Fuses>,
-    /// Core 0 was released and the monitor's cold boot or resume runs on
-    /// its thread: from the slice that saw the release until core 0 runs
-    /// or its start failed.
-    starting_core0: AtomicBool,
+    /// The CPU-cluster cores released whose threads have not taken them
+    /// up yet, a bit each: from the slice that saw the release until the
+    /// core's thread runs it or its start failed.
+    starting: AtomicU8,
 }
 
 /// What [`Bpmp::slice`] works on, under one lock.
@@ -367,7 +363,7 @@ impl Bpmp {
                 power: Power::On,
             }),
             fuses: None,
-            starting_core0: AtomicBool::new(false),
+            starting: AtomicU8::new(0),
         })
     }
 
@@ -425,9 +421,10 @@ impl Bpmp {
         self.fuses.as_ref()
     }
 
-    /// Core 0 runs, or its start failed: a snapshot can be taken again.
-    pub fn core0_started(&self) {
-        self.starting_core0.store(false, Ordering::Release);
+    /// Core `core` runs, or its start failed: a snapshot can be taken
+    /// again.
+    pub fn core_started(&self, core: usize) {
+        self.starting.fetch_and(!(1 << core), Ordering::AcqRel);
     }
 
     /// Runs at most `budget` instructions, unless something outside the
@@ -472,10 +469,15 @@ impl Bpmp {
         if signals.cop_held.load(Ordering::Acquire) {
             return Slice::Held;
         }
-        if signals.cpu0_released.swap(false, Ordering::AcqRel) {
-            let release = release(env);
-            if matches!(release, Slice::Released(_)) {
-                self.starting_core0.store(true, Ordering::Release);
+        let released = signals.cpus_released.load(Ordering::Acquire);
+        if released != 0 {
+            let core = released.trailing_zeros() as usize;
+            signals
+                .cpus_released
+                .fetch_and(!(1 << core), Ordering::AcqRel);
+            let release = release(env, core);
+            if matches!(release, Slice::Released { .. }) {
+                self.starting.fetch_or(1 << core, Ordering::AcqRel);
             }
             return release;
         }
@@ -571,7 +573,7 @@ fn power_down(running: &mut Running, env: &Env<'_>) -> Result<(), String> {
     running.core.reset(0);
     let signals = &blocks.signals;
     signals.cop_restarted.store(false, Ordering::Release);
-    signals.cpu0_released.store(false, Ordering::Release);
+    signals.cpus_released.store(0, Ordering::Release);
     *signals.restart_at.lock().unwrap() = None;
     blocks.flow.reset();
     blocks.evp.reset();
@@ -584,6 +586,9 @@ fn power_down(running: &mut Running, env: &Env<'_>) -> Result<(), String> {
         .expect("all of TZRAM");
     for (address, value) in SC7_RESETS {
         write_register(env.bus, address, value)?;
+    }
+    for (offset, value) in mc::smmu_power_lost_writes() {
+        write_register(env.bus, mc::BASE + offset, value)?;
     }
     env.power.power_lost();
     Ok(())
@@ -638,8 +643,9 @@ pub enum Slice {
     Halted(CopStatus),
     /// The BPMP is held in reset.
     Held,
-    /// CPU-cluster core 0 was let out of reset at this AArch64 address.
-    Released(u64),
+    /// CPU-cluster core `core` was let out of reset at this AArch64
+    /// address.
+    Released { core: usize, entry: u64 },
     /// The SoC entered SC7.
     PoweredDown,
     /// The SoC is in SC7 and nothing wakes it yet.
@@ -650,24 +656,29 @@ pub enum Slice {
     Fault(String),
 }
 
-/// Whether core 0, just let out of reset, can run, and where.
-fn release(env: &Env<'_>) -> Slice {
+/// Whether CPU-cluster core `core`, just let out of reset, can run, and
+/// where.
+fn release(env: &Env<'_>, core: usize) -> Slice {
     let status = match env.bus.read(BPMP_CORE, pmc::BASE + pmc::PWRGATE_STATUS, 4) {
         Access::Done(status) => status as u32,
-        _ => return Slice::Fault("core 0 released; PWRGATE_STATUS unreadable".into()),
+        _ => return Slice::Fault(format!("core {core} released; PWRGATE_STATUS unreadable")),
     };
-    if status & CPU0_PARTITIONS != CPU0_PARTITIONS {
+    let needed = cpu_partitions(core);
+    if status & needed != needed {
         return Slice::Fault(format!(
-            "core 0 released with its power partitions off (PWRGATE_STATUS \
+            "core {core} released with its power partitions off (PWRGATE_STATUS \
              {status:#x}): an unpowered core is not modelled"
         ));
     }
     let vector = env.blocks.sb.aa64_reset_vector();
     if vector.aarch64 {
-        Slice::Released(vector.address)
+        Slice::Released {
+            core,
+            entry: vector.address,
+        }
     } else {
         Slice::Fault(format!(
-            "core 0 released to start in AArch32 (SB_AA64_RESET_LOW {:#x} without \
+            "core {core} released to start in AArch32 (SB_AA64_RESET_LOW {:#x} without \
              AARCH64_MODE_EN): not modelled",
             vector.address
         ))
@@ -684,13 +695,13 @@ pub enum BpmpExit {
 }
 
 /// Runs the BPMP until `stop` is set or it cannot go on; `released` is
-/// called with core 0's entry each time core 0 is let out of reset, and an
-/// error from it ends the run.
+/// called with a CPU-cluster core and its entry each time the core is let
+/// out of reset, and an error from it ends the run.
 pub fn run(
     bpmp: &Bpmp,
     env: &Env<'_>,
     stop: &AtomicBool,
-    released: &mut dyn FnMut(u64) -> Result<(), String>,
+    released: &mut dyn FnMut(usize, u64) -> Result<(), String>,
 ) -> BpmpExit {
     while !stop.load(Ordering::SeqCst) {
         match bpmp.slice(env, SLICE) {
@@ -703,8 +714,8 @@ pub fn run(
                 thread::sleep(env.clock.until(deadline).min(IDLE_POLL))
             }
             Slice::Halted(CopStatus::Running) => {}
-            Slice::Released(entry) => {
-                if let Err(error) = released(entry) {
+            Slice::Released { core, entry } => {
+                if let Err(error) = released(core, entry) {
                     return BpmpExit::Fault(error);
                 }
             }
@@ -953,7 +964,7 @@ impl BpmpBus for BpmpView<'_> {
         let signals = &self.env.blocks.signals;
         self.software_interrupt
             || self.env.blocks.flow.take_halt_change()
-            || signals.cpu0_released.load(Ordering::Acquire)
+            || signals.cpus_released.load(Ordering::Acquire) != 0
             || signals.cop_held.load(Ordering::Acquire)
             || signals.cop_restarted.load(Ordering::Acquire)
     }
@@ -963,15 +974,15 @@ impl BpmpBus for BpmpView<'_> {
 /// are unestablished is IRAM's).
 impl Snapshot for Bpmp {
     /// A slice in progress ends; the next one sees guest time paused.
-    /// Refused while core 0 is being started ([`Bpmp::core0_started`]).
+    /// Refused while a core is being started ([`Bpmp::core_started`]).
     fn quiesce(&self) -> Result<(), SnapshotError> {
         drop(self.running.lock().unwrap());
-        if self.starting_core0.load(Ordering::Acquire) {
-            return Err(SnapshotError::Unsupported(
-                "core 0 being started: the secure monitor's cold boot or SC7 resume runs \
-                 on its thread"
-                    .into(),
-            ));
+        let starting = self.starting.load(Ordering::Acquire);
+        if starting != 0 {
+            return Err(SnapshotError::Unsupported(format!(
+                "core {} being started: the secure monitor runs on it from its reset",
+                starting.trailing_zeros()
+            )));
         }
         Ok(())
     }
@@ -1189,8 +1200,8 @@ pub fn warm_start(
 }
 
 /// The machine's kernel image: set once, at construction for a machine
-/// started at kernel entry, by the secure monitor's cold boot in one
-/// powered on (`Session::cold_boot`).
+/// started at kernel entry, from package2 when the secure monitor's cold
+/// boot enters the kernel in one powered on (`Session::take_kernel`).
 #[derive(Default)]
 pub struct Kernel(OnceLock<KernelImage>);
 
@@ -1281,8 +1292,8 @@ impl<'env> Session<'env> {
             .machine
             .bpmp_env()
             .expect("only a machine powered on runs its BPMP");
-        let exit = run(bpmp, &env, &self.stop, &mut |entry| {
-            self.start_cold_boot(scope, entry);
+        let exit = run(bpmp, &env, &self.stop, &mut |core, _entry| {
+            self.start_from_reset(scope, core);
             Ok(())
         });
         let trace = || {
@@ -1323,24 +1334,28 @@ impl<'env> Session<'env> {
         }
     }
 
-    /// Starts core 0 at `entry` the way the secure monitor would: its
-    /// high-level emulated cold boot or SC7 resume runs on core 0's thread
-    /// (concurrently with the BPMP), and core 0 then enters the kernel
-    /// where it says.
-    fn start_cold_boot<'scope>(&'env self, scope: &'scope thread::Scope<'scope, 'env>, entry: u64) {
-        self.spawn_reporting(scope, 0, move || {
-            let released = self.core0_released(entry);
-            if released.is_ok() {
-                self.switches[0].lock().unwrap().0 = true;
-                self.machine.pause.state.lock().unwrap().threads[0] = true;
+    /// Starts core `core`, just released from reset, on a thread of its
+    /// own: it runs the secure monitor's code from its reset vector
+    /// (concurrently with the BPMP and the other cores), which takes it to
+    /// the kernel.
+    fn start_from_reset<'scope>(
+        &'env self,
+        scope: &'scope thread::Scope<'scope, 'env>,
+        core: usize,
+    ) {
+        self.spawn_reporting(scope, core, move || {
+            let off = self.core_off(core);
+            if off.is_ok() {
+                self.switches[core].lock().unwrap().0 = true;
+                self.machine.pause.state.lock().unwrap().threads[core] = true;
             }
             if let Some(bpmp) = &self.machine.bpmp {
-                bpmp.core0_started();
+                bpmp.core_started(core);
             }
-            match released {
-                Ok(entry) => self.run_core(scope, 0, Start::Entry(entry)),
+            match off {
+                Ok(()) => self.run_core(scope, core, Start::Reset),
                 Err(stop) => CoreReport {
-                    core: 0,
+                    core,
                     stop,
                     state: None,
                 },
@@ -1348,14 +1363,14 @@ impl<'env> Session<'env> {
         });
     }
 
-    /// Waits until core 0's thread, if it has one, has ended: one powered
-    /// off for SC7 ends just after the monitor returns
-    /// ([`CoreStop::Suspended`]), and a release could come that soon. A
-    /// release while core 0 runs is refused.
-    fn core0_off(&self) -> Result<(), CoreStop> {
+    /// Waits until `core`'s thread, if it has one, has ended: one the
+    /// monitor powered off ends just after its `WFI`
+    /// ([`CoreStop::PoweredOff`]), and its release could come that soon.
+    /// A release while the core runs is refused.
+    fn core_off(&self, core: usize) -> Result<(), CoreStop> {
         const GRACE: Duration = Duration::from_secs(1);
         let deadline = std::time::Instant::now() + GRACE;
-        while self.switches[0].lock().unwrap().0 {
+        while self.switches[core].lock().unwrap().0 {
             if self.stop.load(Ordering::SeqCst) {
                 return Err(CoreStop::Requested);
             }
@@ -1363,48 +1378,12 @@ impl<'env> Session<'env> {
                 self.machine
                     .soc
                     .notes
-                    .add("core 0 released while it runs: not modelled".into());
-                return Err(CoreStop::ColdBoot);
+                    .add(format!("core {core} released while it runs: not modelled"));
+                return Err(CoreStop::Monitor { pc: 0 });
             }
             thread::sleep(Duration::from_millis(1));
         }
         Ok(())
-    }
-
-    /// The monitor's part of core 0's release ([`SecureMonitor::core0_released`](crate::secmon::SecureMonitor::core0_released)):
-    /// its cold boot, or its resume from SC7. The kernel a cold boot places
-    /// becomes the machine's ([`Kernel`]): breakpoints, symbols and
-    /// supervisor call tracing resolve against it from then on. A second
-    /// cold boot must place the same kernel.
-    fn core0_released(&self, entry: u64) -> Result<CoreEntry, CoreStop> {
-        self.core0_off()?;
-        let machine = self.machine;
-        let blocks = machine.soc.boot.as_ref().expect("a machine powered on");
-        let context = ColdBootContext {
-            ram: &machine.ram,
-            iram: &blocks.iram,
-            bus: &machine.bus,
-        };
-        let fail = |note: String| {
-            machine.soc.notes.add(note);
-            CoreStop::ColdBoot
-        };
-        let released = machine
-            .secmon
-            .core0_released(entry, context, &self.stop)
-            .map_err(|error| fail(error.to_string()))?;
-        match released {
-            Released::ColdBoot(cold_boot) => {
-                if !machine.image.set(cold_boot.kernel) {
-                    return Err(fail(
-                        "secure monitor cold boot: a kernel other than the one placed before"
-                            .into(),
-                    ));
-                }
-                Ok(cold_boot.entry)
-            }
-            Released::Resume(entry) => Ok(entry),
-        }
     }
 
     /// Runs `body` on a thread of `scope` as a core of this run: counted as
@@ -1425,8 +1404,9 @@ impl<'env> Session<'env> {
                 state: None,
             });
             // The receiver outlives the scope, so this cannot fail. A core
-            // powered off for SC7 is not reported (see `Session::start_core`).
-            if matches!(report.stop, CoreStop::Suspended) {
+            // the monitor powered off is not reported (see
+            // `Session::start_core`).
+            if matches!(report.stop, CoreStop::PoweredOff) {
                 self.started.fetch_sub(1, Ordering::SeqCst);
             } else {
                 let _ = self.reports.send(report);
@@ -1513,7 +1493,12 @@ mod tests {
             };
             // `RST_DEVICES_L` bit 1: the BPMP, as `Soc::new` wires it.
             let car = Car::power_on()
-                .on_cpu0_released(signal(|s| s.cpu0_released.store(true, Ordering::Release)))
+                .on_cpu_released({
+                    let signals = Arc::clone(&blocks.signals);
+                    Box::new(move |core| {
+                        signals.cpus_released.fetch_or(1 << core, Ordering::AcqRel);
+                    })
+                })
                 .on_reset_asserted(
                     0x004,
                     1,
@@ -1689,7 +1674,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         thread::scope(|scope| {
             let runner = scope.spawn(|| {
-                run(&bpmp, &bench.env(), &stop, &mut |entry| {
+                run(&bpmp, &bench.env(), &stop, &mut |_, entry| {
                     entries.lock().unwrap().push(entry);
                     Ok(())
                 })
@@ -1723,7 +1708,7 @@ mod tests {
         }
         let bpmp = load(&bench, &program);
         let env = bench.env();
-        let exit = run(&bpmp, &env, &AtomicBool::new(false), &mut |_| {
+        let exit = run(&bpmp, &env, &AtomicBool::new(false), &mut |_, _| {
             panic!("core 0 must not start")
         });
         let BpmpExit::Fault(fault) = exit else {
@@ -1877,9 +1862,9 @@ mod tests {
         assert_eq!(other.core(), bpmp.core());
         assert_eq!(other.power(), Power::On);
         // While core 0 is being started, a snapshot is refused.
-        bpmp.starting_core0.store(true, Ordering::Release);
+        bpmp.starting.fetch_or(1, Ordering::AcqRel);
         assert!(bpmp.quiesce().is_err());
-        bpmp.core0_started();
+        bpmp.core_started(0);
         assert!(bpmp.quiesce().is_ok());
     }
 
@@ -2054,13 +2039,13 @@ mod tests {
         let entries = StdMutex::new(Vec::new());
         let stop = AtomicBool::new(false);
         let env = bench.env();
-        let monitor = |entry: u64| {
+        let monitor = |core: usize, entry: u64| {
             entries.lock().unwrap().push(entry);
-            bpmp.core0_started();
+            bpmp.core_started(core);
             if entry != u64::from(SECMON_ENTRY) {
                 return Ok(());
             }
-            // CPU_SUSPEND, as the monitor's HLE does it over the bus.
+            // CPU_SUSPEND, as the monitor does it over the bus.
             for (offset, chunk) in sc7_stub().chunks(4).enumerate() {
                 let word = u32::from_le_bytes(chunk.try_into().unwrap());
                 bench.write(u64::from(stub_at) + 4 * offset as u64, word);

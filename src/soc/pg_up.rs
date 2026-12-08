@@ -26,7 +26,7 @@ pub struct PgUp;
 impl MmioDevice for PgUp {
     fn read(&self, core: usize, offset: u64, size: u8) -> Option<u64> {
         match word(offset, size)? {
-            TAG if core < CORE_COUNT => Some(TAG_CPU.into()),
+            TAG if crate::bus::master(core).0 < CORE_COUNT => Some(TAG_CPU.into()),
             TAG => Some(TAG_COP.into()),
             _ => None,
         }

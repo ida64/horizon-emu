@@ -1,6 +1,7 @@
 //! Tegra X1 blocks outside the CPU cluster, and the board devices wired to
 //! them, as far as the kernel and its initial processes use them.
 
+pub mod actmon;
 pub mod adsp;
 pub mod agic;
 pub mod ahb;
@@ -80,7 +81,7 @@ pub mod xusb_padctl;
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 use crate::{boot::BootParams, bus::Bus, clock::GuestClock, gic::Gic, memory::GuestRam};
@@ -460,9 +461,9 @@ impl Start<'_> {
 /// processor, for the BPMP's run loop to act on between instructions.
 #[derive(Default)]
 pub struct BootSignals {
-    /// CPU-cluster core 0 has just been let out of reset
-    /// ([`car::Car::on_cpu0_released`]).
-    pub cpu0_released: AtomicBool,
+    /// The CPU-cluster cores just let out of reset, a bit each
+    /// ([`car::Car::on_cpu_released`]).
+    pub cpus_released: AtomicU8,
     /// The BPMP is held in reset: `RST_DEVICES_L` bit 1 (`COP`, hekate
     /// `clock.h`) set.
     pub cop_held: AtomicBool,
@@ -499,8 +500,9 @@ pub struct Soc {
     /// The power management IC: the power key, the clock's alarms, and
     /// the interrupt output that wakes a sleeping console.
     pub pmic: max77620::Max77620,
-    /// The power management controller, where wake events arrive.
-    pmc: Arc<Pmc>,
+    /// The power management controller, where wake events arrive and the
+    /// flow controller power-gates CPU cores.
+    pub pmc: Arc<Pmc>,
     /// The fuse block; set once it is built.
     pub fuse: std::sync::OnceLock<Arc<fuse::Fuse>>,
     /// The boot chain's blocks, in a machine that runs it.
@@ -662,11 +664,15 @@ impl Soc {
             (Some(iram), Some(tzram)) => Box::new(se::BootMemory::new(
                 Arc::clone(iram),
                 Arc::clone(tzram),
-                Arc::clone(ram),
+                DeviceMemory::new(&mc, ram, mc::SMMU_SE_ASID),
             )),
             _ => Box::new(DeviceMemory::new(&mc, ram, mc::SMMU_SE_ASID)),
         };
         let se = Arc::new(se::Se::new(se_memory, Arc::clone(&notes), params.rng_seed));
+        if power_on {
+            // The secure monitor's own code takes it as its FIQ.
+            se.connect_interrupt(line(&gic, se::INTERRUPT));
+        }
         bus.map(
             "security engine",
             se::BASE,
@@ -1136,6 +1142,12 @@ impl Soc {
                     sysctr0::SIZE,
                     Box::new(sysctr0::Sysctr0::power_on()),
                 );
+                bus.map(
+                    "activity monitor",
+                    actmon::BASE,
+                    actmon::SIZE,
+                    Box::new(actmon::Actmon::power_on()),
+                );
                 let mselect = Arc::new(mselect::Mselect::power_on());
                 bus.map(
                     "MSELECT",
@@ -1144,30 +1156,33 @@ impl Soc {
                     Box::new(Arc::clone(&mselect)),
                 );
                 let (held, released) = (Arc::clone(&mselect), mselect);
-                car.on_cpu0_released(signal(|s| s.cpu0_released.store(true, Ordering::Release)))
-                    .on_reset_asserted(
-                        mselect::RESET.0,
-                        mselect::RESET.1,
-                        Box::new(move || held.hold()),
-                    )
-                    .on_reset_released(
-                        mselect::RESET.0,
-                        mselect::RESET.1,
-                        Box::new(move || released.release()),
-                    )
-                    .on_reset_asserted(
-                        COP_RESET.0,
-                        COP_RESET.1,
-                        signal(|s| s.cop_held.store(true, Ordering::Release)),
-                    )
-                    .on_reset_released(
-                        COP_RESET.0,
-                        COP_RESET.1,
-                        signal(|s| {
-                            s.cop_held.store(false, Ordering::Release);
-                            s.cop_restarted.store(true, Ordering::Release);
-                        }),
-                    )
+                let cpus = Arc::clone(&boot.signals);
+                car.on_cpu_released(Box::new(move |core| {
+                    cpus.cpus_released.fetch_or(1 << core, Ordering::AcqRel);
+                }))
+                .on_reset_asserted(
+                    mselect::RESET.0,
+                    mselect::RESET.1,
+                    Box::new(move || held.hold()),
+                )
+                .on_reset_released(
+                    mselect::RESET.0,
+                    mselect::RESET.1,
+                    Box::new(move || released.release()),
+                )
+                .on_reset_asserted(
+                    COP_RESET.0,
+                    COP_RESET.1,
+                    signal(|s| s.cop_held.store(true, Ordering::Release)),
+                )
+                .on_reset_released(
+                    COP_RESET.0,
+                    COP_RESET.1,
+                    signal(|s| {
+                        s.cop_held.store(false, Ordering::Release);
+                        s.cop_restarted.store(true, Ordering::Release);
+                    }),
+                )
             }
             None => car,
         };

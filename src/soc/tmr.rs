@@ -15,7 +15,7 @@
 //! `CNTR_FREEZE` (`0x03C`); watchdogs `WDT0`..`WDT4` at `0x100` + 0x20·n,
 //! `CONFIG` (+0), `STATUS` (+4; bit 0 says the watchdog runs, and the boot
 //! ROM asks it of `WDT4`, `0x104758`), `COMMAND` (+8), `UNLOCK_PATTERN`
-//! (+0xC).
+//! (+0xC); `SHARED_TIMER_SECURE_CFG` (`0x1A4`), which timers are Secure.
 //!
 //! Power-on values: the NX bootloader's hardware-state check reads all of
 //! those as zero in the bits it looks at (`nxbl_hwcheck.csv`, the check
@@ -89,6 +89,11 @@ pub const SIZE: u64 = 0x400;
 const TIMERUS_CNTR_1US: u64 = 0x10;
 const TIMERUS_USEC_CFG: u64 = 0x14;
 const TIMERUS_CNTR_FREEZE: u64 = 0x3C;
+/// Which timers and watchdogs only Secure masters may program, a bit each
+/// (the secure monitor makes `TMR5`..`TMR8` and `WDT0`..`WDT3` Secure,
+/// Atmosphère `secmon_setup.cpp`); written by Secure masters only, and
+/// otherwise storage: nothing here checks the master of a timer access.
+const SHARED_TIMER_SECURE_CFG: u64 = 0x1A4;
 /// One tick per microsecond from a CLK_M of 19.2 MHz, and of 38.4 MHz.
 const USEC_CFG_19_2_MHZ: u32 = 0x045F;
 const USEC_CFG_38_4_MHZ: u32 = 0x04BF;
@@ -161,7 +166,7 @@ impl Timers {
             registers: RegisterFile::strict(
                 timers
                     .chain(watchdogs)
-                    .chain([TIMERUS_CNTR_FREEZE])
+                    .chain([TIMERUS_CNTR_FREEZE, SHARED_TIMER_SECURE_CFG])
                     .map(|register| (register, 0)),
             ),
             watched: true,
@@ -271,7 +276,7 @@ impl MmioDevice for Timers {
         }
     }
 
-    fn write(&self, _core: usize, offset: u64, size: u8, value: u64) -> Option<()> {
+    fn write(&self, core: usize, offset: u64, size: u8, value: u64) -> Option<()> {
         let register = word(offset, size)?;
         let value = value as u32;
         let watchdog = WATCHDOGS
@@ -294,6 +299,9 @@ impl MmioDevice for Timers {
             // The interrupt never fires: nothing to clear, and the count of
             // a stopped timer stays zero.
             (pcr, _) if pcr >= PCR && TIMERS.contains(&(pcr - PCR)) => {}
+            (SHARED_TIMER_SECURE_CFG, _) if crate::bus::master(core).1 => {
+                self.registers.set(register, value)
+            }
             _ => return None,
         }
         self.reschedule();

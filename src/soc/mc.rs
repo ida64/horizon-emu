@@ -110,6 +110,33 @@ const ASID_FIELD: u32 = 0x7F;
 /// Device addresses are 34 bits wide.
 const ADDRESS_LIMIT: u64 = 1 << 34;
 
+/// The clients' ASID registers (Atmosphère `tegra_mc.hpp`,
+/// `MC_SMMU_*_ASID`).
+const SMMU_CLIENT_ASIDS: [u64; 39] = [
+    0x238, 0x23C, 0x240, 0x244, 0x250, 0x254, 0x258, 0x264, 0x268, 0x26C, 0x270, 0x274, 0x280,
+    0x284, 0x288, 0x28C, 0x294, 0x298, 0xA88, 0xA94, 0xA98, 0xA9C, 0xAA0, 0xAA4, 0xAA8, 0xAAC,
+    0xAB0, 0xAB4, 0xAB8, 0xABC, 0xAC0, 0xAC4, 0xAC8, 0xACC, 0xAD0, 0xAD4, 0xAD8, 0xADC, 0xAE0,
+];
+
+/// Register writes, `(offset, value)`, that put the SMMU's address
+/// spaces back as SC7 leaves them: every client's ASID register and every
+/// address space's page directory at zero, so every client bypasses the
+/// SMMU. The memory controller loses them in SC7: the kernel saves both
+/// before sleeping and writes them back after its wake (mesosphere
+/// `KDevicePageTable::Sleep`, `Wakeup`), and the boot ROM's restore from
+/// PMC scratch does not cover them. In between, the warmboot firmware has
+/// the security engine read the monitor's TZRAM save at its physical DRAM
+/// address.
+pub fn smmu_power_lost_writes() -> impl Iterator<Item = (u64, u32)> {
+    let directories = (0..ASID_COUNT as u32)
+        .flat_map(|asid| [(SMMU_PTB_ASID, asid), (SMMU_PTB_DATA, 0)]);
+    SMMU_CLIENT_ASIDS
+        .into_iter()
+        .map(|register| (register, 0))
+        .chain(directories)
+        .chain([(SMMU_PTB_ASID, 0)])
+}
+
 /// Page directory and page table entries share a layout: a frame number,
 /// and for directory entries whether it names a page table.
 const ENTRY_FRAME: u32 = 0x003F_FFFF;
@@ -153,6 +180,14 @@ pub type ViolationReport = Box<dyn Fn(String) + Send + Sync>;
 
 /// How many kernel carveouts there are.
 pub const KERNEL_CARVEOUT_COUNT: usize = 2;
+
+/// Where the kernel carveouts' bounds are programmed: general carveouts 4
+/// and 5, their base (`MC_SECURITY_CARVEOUTn_BOM`) and their size in
+/// 128 KiB units (`_SIZE_128KB`), which the secure monitor writes from
+/// the kernel's `ConfigureCarveout` (its `0x1F0143C90`; `0xCF8` and
+/// `0xD48` are the carveouts' configuration registers).
+const KERNEL_CARVEOUT_REGISTERS: [(u64, u64); KERNEL_CARVEOUT_COUNT] =
+    [(0xCFC, 0xD04), (0xD4C, 0xD54)];
 
 /// The clients the kernel carveouts let through, by their ASID register:
 /// the display controllers, host1x, VIC, the SDMMC ports, APB DMA (its
@@ -207,6 +242,11 @@ impl Mc {
     pub fn set_kernel_carveout(&self, index: usize, base: u64, size: u64) {
         self.kernel_carveouts.lock().unwrap()[index] = (base, size);
         self.changed();
+    }
+
+    /// The kernel carveouts, `(base, size)`; a size of zero is none.
+    pub fn kernel_carveouts(&self) -> [(u64, u64); KERNEL_CARVEOUT_COUNT] {
+        *self.kernel_carveouts.lock().unwrap()
     }
 
     /// Something a client's view depends on changed: every cached view and
@@ -476,9 +516,11 @@ pub const PLACEMENT_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 /// at `physical` added: equal for equal sequences of pieces, and with
 /// overwhelming likelihood different otherwise (FNV-1a over the words).
 pub fn place_piece(fingerprint: u64, physical: u64, len: usize) -> u64 {
-    [physical, len as u64].into_iter().fold(fingerprint, |hash, word| {
-        (hash ^ word).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+    [physical, len as u64]
+        .into_iter()
+        .fold(fingerprint, |hash, word| {
+            (hash ^ word).wrapping_mul(0x0000_0100_0000_01b3)
+        })
 }
 
 /// Guest memory as one memory client sees it: what a device that masters
@@ -781,6 +823,15 @@ impl MmioDevice for Mc {
                 self.registers.set(register, value as u32);
                 if let Some(channels) = &self.channels {
                     channels.broadcast(register, value as u32);
+                }
+                if let Some(index) = KERNEL_CARVEOUT_REGISTERS
+                    .iter()
+                    .position(|&(base, size)| register == base || register == size)
+                {
+                    let (base, size) = KERNEL_CARVEOUT_REGISTERS[index];
+                    let base = u64::from(self.registers.get(base).unwrap_or(0));
+                    let size = u64::from(self.registers.get(size).unwrap_or(0)) << 17;
+                    self.set_kernel_carveout(index, base, size);
                 }
             }
         }

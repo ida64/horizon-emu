@@ -157,14 +157,21 @@ pub const WAKE_EVENT_PMIC: u8 = 51;
 pub const WAKE_EVENT_UART2_CTS: u8 = 6;
 pub const WAKE_EVENT_UART3_CTS: u8 = 7;
 
-/// Partitions powered at kernel entry: the CPU rail (CRAIL, 0), the
-/// non-CPU part of the fast cluster (C0NC, 15) and its first core (CE0, 14)
-/// — fusee `fusee_cpu.cpp:141-143` powers these before starting the CPU.
-/// The other three cores (CE1-3, 9-11) are the secure monitor's to switch,
-/// when the kernel starts and stops them. Every other partition is assumed
-/// off: no public stage of the boot chain powers one, and the firmware's
-/// clock driver turns on what it needs.
-const POWERED_AT_ENTRY: u32 = 1 << 0 | 1 << 14 | 1 << 15;
+/// The partitions of the CPU cluster: each core's own (CE0 is 14, CE1 to
+/// CE3 are 9 to 11, exosphere `CpuPowerGateTogglePartitionIds`), the
+/// cluster's non-CPU part (C0NC) and the CPU rail (CRAIL).
+pub const CPU_PARTITIONS: [u32; 4] = [14, 9, 10, 11];
+pub const PARTITION_C0NC: u32 = 15;
+pub const PARTITION_CRAIL: u32 = 0;
+
+/// Partitions powered at kernel entry: the CPU rail, the non-CPU part of
+/// the fast cluster and its first core — fusee `fusee_cpu.cpp:141-143`
+/// powers these before starting the CPU. The other three cores are the
+/// secure monitor's to switch, when the kernel starts and stops them.
+/// Every other partition is assumed off: no public stage of the boot
+/// chain powers one, and the firmware's clock driver turns on what it
+/// needs.
+const POWERED_AT_ENTRY: u32 = 1 << PARTITION_CRAIL | 1 << CPU_PARTITIONS[0] | 1 << PARTITION_C0NC;
 
 /// The GPU rail's gate: bit 0 set clamps the rail off. The firmware's
 /// clock driver reads it when it starts, to count the rail as in use if
@@ -402,6 +409,13 @@ impl Pmc {
             }
             self.registers.set(WAKE_LVL[index], level);
         }
+    }
+
+    /// The flow controller power-gates `partitions` (a bit per partition
+    /// ID), as a CPU core's `WFI` asks it to
+    /// ([`super::flow::FlowController::cpu_wfi`]).
+    pub fn power_gate(&self, partitions: u32) {
+        *self.powered.lock().unwrap() &= !partitions;
     }
 }
 

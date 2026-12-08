@@ -62,6 +62,12 @@ pub const PAYLOAD_COUNT: usize = 3;
 /// `0x80060000`, its offset `0x60000`.
 pub const DRAM_BASE: u64 = 0x8000_0000;
 
+/// Where the NX bootloader leaves package2 for the secure monitor, as read
+/// from its BCPKG2 partition (both in their main routines), and the most
+/// the bootloader reads: the header's size must be within it.
+pub const LOADED_ADDRESS: u64 = 0xA980_0000;
+pub const LOADED_SIZE_LIMIT: usize = 0x7F_C000;
+
 /// The retail package2 public modulus, big-endian, exponent 65537
 /// (Switchbrew "Package2", "Public Keys", "Retail Modulus"). It is public
 /// and the monitor holds it as a constant, so it lives here rather than in
@@ -112,8 +118,8 @@ pub const NEWEST_KEY_GENERATION: u8 = 0x16;
 /// the monitor's minimum (Switchbrew, whose table of the two constants
 /// ends at 13.0.0). Both have gone up by one with each firmware here
 /// (21.0.0: 0x16 and 0x1D, 22.5.0: 0x17 and 0x1E, 23.0.0: 0x18 and 0x1F,
-/// 23.5.0: 0x19 and 0x20), so the HLE monitor, which stands for the
-/// 23.5.0 one, takes the values its own package2 carries. The real
+/// 23.5.0: 0x19 and 0x20), so the check here, which stands for the
+/// 23.5.0 monitor's, takes the values its own package2 carries. The real
 /// minimum may be lower; a package2 between it and this value would be
 /// refused here and accepted by the console.
 pub const CURRENT_BOOTLOADER_VERSION: u8 = 0x19;

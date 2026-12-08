@@ -156,17 +156,18 @@
 //! IV word whose update permission is gone (an RSA key word by register,
 //! any word by an operation into the key table, or through
 //! [`Se::load_key`] which returns an error instead; AES key and IV words
-//! written through `_DATA` are ignored, see above), using an RSA slot
-//! whose key use permission is gone, input or
-//! output lists too short for the operation, restarts, and any field
-//! combination not listed above, the context save's included. An AES
-//! slot's key use permission gates nothing \[inference: the secure monitor
-//! takes it from slots 8 to 15 (`0x1F01E1368`, flags `0x140`) and then
-//! decrypts with slot 13's key into slot 12 there and runs every key of
-//! slots 10 to 15 through the engine for its digest (`0x1F0143DD8`),
-//! which a refusal would end in its panic; what the permission keeps from
-//! a non-secure requester is not public, and every requester that reaches
-//! this device is taken as secure\].
+//! written through `_DATA` are ignored, see above), input or output lists
+//! too short for the operation, restarts, and any field combination not
+//! listed above, the context save's included. A slot's key use permission
+//! gates nothing, AES or RSA \[inference: the secure monitor takes it from
+//! AES slots 8 to 15 (`0x1F01E1368`, flags `0x140`) and then decrypts with
+//! slot 13's key into slot 12 there and runs every key of slots 10 to 15
+//! through the engine for its digest (`0x1F0143DD8`), and it takes it from
+//! both RSA slots (`SE_RSA_KEYTABLE_ACCESS` = 2, Atmosphère's
+//! `ExpectedSeStickyBits` likewise) before it verifies package2's
+//! signature with RSA slot 0; what the permission keeps from a non-secure
+//! requester is not public, and every requester that reaches this device
+//! is taken as secure\].
 //!
 //! # Context save
 //!
@@ -226,17 +227,20 @@
 //!
 //! # Not shared with the HLE secure monitor
 //!
-//! [`crate::secmon`] keeps its own key slots and software crypto for the
-//! kernel's `spl` requests. Sharing this engine would need the monitor to
-//! drive it through [`Se`]'s registers (or a typed API over the same
-//! state) with [`crate::machine`]'s engine memory, the monitor's key slot
-//! numbering to match the hardware's (it uses slots as the firmware does),
-//! and its asynchronous-operation bookkeeping to map onto `OP_DONE`.
+//! In a machine started at the kernel, [`crate::secmon`] keeps its own key
+//! slots and software crypto for the kernel's `spl` requests. Sharing this
+//! engine would need the monitor to drive it through [`Se`]'s registers
+//! (or a typed API over the same state) with [`crate::machine`]'s engine
+//! memory, the monitor's key slot numbering to match the hardware's (it
+//! uses slots as the firmware does), and its asynchronous-operation
+//! bookkeeping to map onto `OP_DONE`. In a machine powered on, the secure
+//! monitor's own code drives this engine, its interrupt included
+//! ([`Se::connect_interrupt`]).
 //!
 //! Key material is machine state: snapshots save it. Nothing here prints a
 //! key or formats one into a note.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use aes::{
     Aes128, Aes192, Aes256,
@@ -252,11 +256,14 @@ use serde::{Deserialize, Serialize};
 use super::{Notes, iram::Iram, mc::DeviceMemory, regs::word, tzram::Tzram};
 use crate::{
     bus::MmioDevice,
-    memory::GuestRam,
     snapshot::{Snapshot, SnapshotError, decode, encode},
 };
 
 pub const BASE: u64 = 0x7001_2000;
+
+/// The engine's interrupt at the interrupt controller (exosphere
+/// `SecurityEngineInterruptId`).
+pub const INTERRUPT: u32 = 90;
 pub const SIZE: u64 = 0x2000;
 
 const SECURITY: u64 = 0x000;
@@ -429,10 +436,10 @@ const ACCESS_UIV_READ: u32 = 1 << 4;
 const ACCESS_UIV_UPDATE: u32 = 1 << 5;
 const ACCESS_KEY_USE: u32 = 1 << 6;
 const ACCESS_RESET: u32 = 0x7F;
-/// RSA slot access register bits.
+/// RSA slot access register bits; bit 2 is key use, which gates nothing
+/// here (see "Refusals").
 const RSA_ACCESS_KEY_READ: u32 = 1 << 0;
 const RSA_ACCESS_KEY_UPDATE: u32 = 1 << 1;
-const RSA_ACCESS_KEY_USE: u32 = 1 << 2;
 const RSA_ACCESS_RESET: u32 = 0x7;
 
 /// Linked list entries the engine follows at most \[assumption: no limit
@@ -478,18 +485,22 @@ impl EngineMemory for DeviceMemory {
     }
 }
 
-/// Memory as the engine reaches it while the boot chain runs: IRAM, TZRAM
-/// and DRAM at its physical addresses. TZRAM is what the secure monitor
-/// encrypts to DRAM before SC7 and the warmboot firmware decrypts back
-/// (both through this engine, `warmboot-research` §4 and §7). The engine's
-/// ASID register stays disabled until the kernel attaches it
-/// ([`super::mc`]), and a client whose register is disabled is taken to
-/// bypass the SMMU \[assumption\]. A range that is not all in one of them
-/// cannot be reached.
+/// Memory as the engine reaches it in a machine that runs the boot chain:
+/// IRAM and TZRAM at their physical addresses, DRAM as its SMMU client
+/// ([`DeviceMemory`]). TZRAM is what the secure monitor encrypts to DRAM
+/// before SC7 and the warmboot firmware decrypts back (both through this
+/// engine, `warmboot-research` §4 and §7). The engine's ASID register
+/// stays disabled until the kernel attaches it ([`super::mc`]), and a
+/// client whose register is disabled bypasses the SMMU \[assumption\];
+/// from then on the addresses in the lists the monitor's `ComputeAes`
+/// hands it are the device addresses `spl` mapped for it. IRAM and TZRAM
+/// are taken to stay physical \[assumption\]: nothing the kernel runs puts
+/// them through the engine. A range that is not all in one of them cannot
+/// be reached.
 pub struct BootMemory {
     iram: Arc<Iram>,
     tzram: Arc<Tzram>,
-    dram: Arc<GuestRam>,
+    dram: DeviceMemory,
 }
 
 /// Where `len` bytes at `address` are relative to the region of `size`
@@ -506,7 +517,7 @@ fn place(address: u32, len: usize, base: u64, size: u64) -> Option<Option<u32>> 
 }
 
 impl BootMemory {
-    pub fn new(iram: Arc<Iram>, tzram: Arc<Tzram>, dram: Arc<GuestRam>) -> Self {
+    pub fn new(iram: Arc<Iram>, tzram: Arc<Tzram>, dram: DeviceMemory) -> Self {
         Self { iram, tzram, dram }
     }
 }
@@ -669,6 +680,7 @@ pub struct Se {
     notes: Arc<Notes>,
     state: Mutex<State>,
     srk_sink: Mutex<Option<SrkSink>>,
+    interrupt: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
 }
 
 impl Se {
@@ -680,7 +692,17 @@ impl Se {
             notes,
             state: Mutex::new(State::new(seed)),
             srk_sink: Mutex::new(None),
+            interrupt: OnceLock::new(),
         }
+    }
+
+    /// Has the engine drive `line`, its interrupt (INTID 90, which the
+    /// secure monitor takes as its FIQ): high while a bit of
+    /// `SE_INT_STATUS` is set that `SE_INT_ENABLE` enables \[inference\]:
+    /// exosphere's handler masks it by clearing `SE_INT_ENABLE`
+    /// (`se::HandleInterrupt`), so the level follows the enabled status.
+    pub fn connect_interrupt(&self, line: Box<dyn Fn(bool) + Send + Sync>) {
+        let _ = self.interrupt.set(line);
     }
 
     /// Has `sink` take the SRK when a context save sends it to the PMC.
@@ -784,10 +806,14 @@ impl MmioDevice for Se {
         let result = word(offset, size)
             .ok_or_else(|| format!("{size}-byte write at {offset:#x}"))
             .and_then(|offset| {
-                self.state
-                    .lock()
-                    .unwrap()
-                    .write(self.memory.as_ref(), offset, value as u32)
+                let mut state = self.state.lock().unwrap();
+                let written = state.write(self.memory.as_ref(), offset, value as u32);
+                let level = state.int_status & state.int_enable != 0;
+                drop(state);
+                if let Some(line) = self.interrupt.get() {
+                    line(level);
+                }
+                written
             })
             .and_then(|srk| {
                 let Some(words) = srk else {
@@ -1020,6 +1046,12 @@ impl State {
             INT_ENABLE => self.int_enable,
             INT_STATUS => self.int_status,
             CONFIG => self.config,
+            // The monitor reads it back after starting an operation, to
+            // make sure the write reached the engine (exosphere
+            // `StartOperation`, which discards the value). Operations end
+            // as they start, so the OP field reads its reset value, ABORT
+            // (0) \[assumption\].
+            OPERATION => 0,
             IN_LL_ADDR => self.in_list,
             OUT_LL_ADDR => self.out_list,
             HASH_RESULT..=HASH_RESULT_LAST => self.hash[index(offset, HASH_RESULT)],
@@ -1660,11 +1692,6 @@ impl State {
             return Err(format!("SE_RSA_EXP_SIZE {exponent_words}: not modelled"));
         }
         let key = &self.rsa_slots[slot];
-        if key.access & RSA_ACCESS_KEY_USE == 0 {
-            return Err(format!(
-                "RSA with key slot {slot}, whose access register forbids its use"
-            ));
-        }
         let modulus = BigUint::from_slice(&key.modulus[..width]);
         if modulus == BigUint::default() {
             return Err(format!("RSA with key slot {slot}, whose modulus is zero"));
@@ -1995,6 +2022,16 @@ impl Sha {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{boot::DramSize, memory::GuestRam, soc::mc};
+
+    /// `dram` as the engine reaches it, its SMMU client not attached.
+    fn engine_dram(dram: &Arc<GuestRam>) -> DeviceMemory {
+        DeviceMemory::new(
+            &Arc::new(mc::Mc::new(DramSize::Gb4)),
+            dram,
+            mc::SMMU_SE_ASID,
+        )
+    }
 
     const IRAM: u32 = 0x4000_0000;
     /// Where the tests put their lists and buffers.
@@ -2502,11 +2539,11 @@ mod tests {
         assert_eq!(bench.read(RSA_KEYTABLE_DATA), 0);
         bench.write(RSA_SECURITY_PERKEY, !(1 << 1));
         assert_eq!(bench.read(RSA_KEYTABLE_DATA), 0xFFFF_FFFF);
-        // A slot whose use is revoked refuses.
-        bench.write(RSA_KEYTABLE_ACCESS + 4, !RSA_ACCESS_KEY_USE);
+        // A slot whose use is revoked still works for the secure world,
+        // as the monitor's locked slots do for it.
+        bench.write(RSA_KEYTABLE_ACCESS + 4, !(1 << 2));
         assert_eq!(bench.read(RSA_KEYTABLE_ACCESS + 4), RSA_ACCESS_KEY_UPDATE);
-        assert_eq!(bench.se.write(0, OPERATION, 4, OP_START.into()), None);
-        assert!(bench.notes.take()[0].contains("RSA with key slot 1"));
+        assert_eq!(rsa_exponentiate(&bench, 1, 64, &encrypted), message);
     }
 
     /// The forms the boot ROM uses for its signature check, and the
@@ -2813,7 +2850,7 @@ mod tests {
         let iram = Arc::new(Iram::new());
         let tzram = Arc::new(Tzram::new());
         let dram = Arc::new(GuestRam::new(0x8000_0000, 0x2_0000).unwrap());
-        let memory = BootMemory::new(Arc::clone(&iram), Arc::clone(&tzram), Arc::clone(&dram));
+        let memory = BootMemory::new(Arc::clone(&iram), Arc::clone(&tzram), engine_dram(&dram));
         let se = Se::new(Box::new(memory), Arc::default(), 7);
         let write = |offset: u64, value: u32| se.write(0, offset, 4, value.into()).unwrap();
         let list = |at: u32, address: u32, size: u32| {
@@ -2849,7 +2886,7 @@ mod tests {
         tzram.copy_out(0x2000, &mut decrypted).unwrap();
         assert_eq!(decrypted, plaintext);
         // A range across the end of TZRAM is reached by nobody.
-        let memory = BootMemory::new(iram, tzram, dram);
+        let memory = BootMemory::new(iram, tzram, engine_dram(&dram));
         assert_eq!(memory.read(0x7C01_FFF8, &mut [0; 16]), None);
     }
 
@@ -2896,7 +2933,7 @@ mod tests {
     fn the_engine_after_the_boot_roms_and_tsecs_locks_passes_the_nx_bootloaders_check() {
         let notes: Arc<Notes> = Arc::default();
         let dram = Arc::new(GuestRam::new(0x8000_0000, 0x1000).unwrap());
-        let memory = BootMemory::new(Arc::default(), Arc::default(), dram);
+        let memory = BootMemory::new(Arc::default(), Arc::default(), engine_dram(&dram));
         let se = Se::new(Box::new(memory), notes, 7);
         // What runs before the bootloader changes: SBK and SSK
         // read-protected (boot ROM), slot 13's per-key bit (TSEC step).

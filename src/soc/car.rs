@@ -23,8 +23,8 @@
 //!   completes its clock change ([`Car::on_emc_clock_change`]);
 //! * modules with state of their own learn when their reset is asserted
 //!   or released ([`Car::on_reset_asserted`], [`Car::on_reset_released`]);
-//! * the CPU cluster's core 0 starts when its resets are released with the
-//!   cluster clocked ([`Car::on_cpu0_released`]).
+//! * a CPU-cluster core starts when its resets are released with the
+//!   cluster clocked ([`Car::on_cpu_released`]).
 //!
 //! [`Car::new`] is the block as the boot chain leaves it for the kernel;
 //! [`Car::power_on`] as the SoC comes out of reset, for a machine that runs
@@ -56,7 +56,7 @@
 //! 38.4 MHz.
 
 use super::regs::{RegisterFile, word};
-use crate::{bus::MmioDevice, snapshot::Snapshot};
+use crate::{boot::CORE_COUNT, bus::MmioDevice, snapshot::Snapshot};
 
 pub const BASE: u64 = 0x6000_6000;
 pub const SIZE: u64 = 0x1000;
@@ -108,7 +108,16 @@ const RST_CPUG_CMPLX: u64 = 0x450;
 /// and 16 (core 0), 24 and 30 (hekate's comment calls them L2 and debug
 /// resets). Bit 29 (`NONCPU` in hekate) is never cleared by that
 /// bootloader, and the console runs: it is not needed \[inference\].
-const CPU0_RUN_RESETS: u32 = 1 << 0 | 1 << 16 | 1 << 24 | 1 << 30;
+const CPU0_RUN_RESETS: u32 = cpu_run_resets(0);
+
+/// Resets that must be released for core `core` to run: its own two and
+/// the cluster's ([`CPU0_RUN_RESETS`]). The secure monitor starts cores 1
+/// to 3 by holding and releasing their own two (Atmosphère `ResetCpu`,
+/// `StartCpu`: `CPURESETn` and `CORERESETn`).
+const fn cpu_run_resets(core: usize) -> u32 {
+    1 << core | 1 << (16 + core) | 1 << 24 | 1 << 30
+}
+
 /// The cluster's resets when the NX bootloader starts: its hardware-state
 /// check requires `RST_CPUG_CMPLX & 0x71FFFFFF == 0x61FF000F`
 /// (`nxbl_hwcheck.csv`, text `0x40002A7C`); the bits it does not check
@@ -126,7 +135,7 @@ pub const CPUG_RESETS_AT_POWER_ON: u32 = 0x61FF_000F;
 pub const CPUG_RESETS_AFTER_SC7: u32 = CPUG_RESETS_AT_POWER_ON & !(1 << 24 | 1 << 30);
 /// At kernel entry the bootloader has released core 0
 /// ([`CPU0_RUN_RESETS`]); cores 1 to 3 are the secure monitor's to
-/// start, which this machine does through the power partitions alone.
+/// start.
 const CPUG_RESETS_AT_ENTRY: u32 = CPUG_RESETS_AT_POWER_ON & !CPU0_RUN_RESETS;
 /// `CLK_OUT_ENB_V` bit 0: the fast CPU cluster's clock (`CLK_V_CPUG`,
 /// hekate `clock.h`).
@@ -545,8 +554,8 @@ pub struct Car {
     reset_hooks: Vec<(u64, u32, ResetHook)>,
     /// `(reset register, bit, hook)`, see [`Car::on_reset_released`].
     release_hooks: Vec<(u64, u32, ResetHook)>,
-    /// See [`Car::on_cpu0_released`].
-    cpu0_released: Option<ResetHook>,
+    /// See [`Car::on_cpu_released`].
+    cpu_released: Option<Box<dyn Fn(usize) + Send + Sync>>,
 }
 
 /// What the block holds at power-on. The NX bootloader checks 253 of its
@@ -715,7 +724,7 @@ impl Car {
             emc_clock_change: None,
             reset_hooks: Vec::new(),
             release_hooks: Vec::new(),
-            cpu0_released: None,
+            cpu_released: None,
         }
     }
 
@@ -729,25 +738,26 @@ impl Car {
             emc_clock_change: None,
             reset_hooks: Vec::new(),
             release_hooks: Vec::new(),
-            cpu0_released: None,
+            cpu_released: None,
         }
     }
 
-    /// Has `hook` called when CPU-cluster core 0 starts to run: when a
-    /// write leaves all of its resets released (`CPU0_RUN_RESETS`) with
-    /// the cluster's clock running (`CLK_OUT_ENB_V` bit 0), and one of the
-    /// two did not hold before it. Power to the core (the PMC's
-    /// partitions) and where it starts are for the hook to check.
-    pub fn on_cpu0_released(mut self, hook: Box<dyn Fn() + Send + Sync>) -> Self {
-        self.cpu0_released = Some(hook);
+    /// Has `hook` called with a CPU-cluster core's number when that core
+    /// starts to run: when a write leaves all of its resets released
+    /// ([`cpu_run_resets`]) with the cluster's clock running
+    /// (`CLK_OUT_ENB_V` bit 0), and one of the two did not hold before it.
+    /// Power to the core (the PMC's partitions) and where it starts are
+    /// for the hook to check.
+    pub fn on_cpu_released(mut self, hook: Box<dyn Fn(usize) + Send + Sync>) -> Self {
+        self.cpu_released = Some(hook);
         self
     }
 
-    /// Whether core 0 is out of reset and clocked.
-    fn cpu0_runs(&self) -> bool {
+    /// Whether core `core` is out of reset and clocked.
+    fn cpu_runs(&self, core: usize) -> bool {
         let resets = self.registers.get(RST_CPUG_CMPLX);
         let clocks = self.registers.get(CLK_OUT_ENB_V);
-        resets.is_some_and(|held| held & CPU0_RUN_RESETS == 0)
+        resets.is_some_and(|held| held & cpu_run_resets(core) == 0)
             && clocks.is_some_and(|enabled| enabled & CLK_V_CPUG != 0)
     }
 
@@ -849,7 +859,7 @@ impl MmioDevice for Car {
         let value = value as u32;
         let target = set_clear_target(register).map_or(register, |(target, _)| target);
         let before = self.registers.get(target);
-        let cpu0_ran = self.cpu0_runs();
+        let ran = std::array::from_fn::<bool, CORE_COUNT, _>(|core| self.cpu_runs(core));
         match set_clear_target(register) {
             Some((target, true)) => self.registers.update(target, |bits| bits | value)?,
             Some((target, false)) => self.registers.update(target, |bits| bits & !value)?,
@@ -868,11 +878,10 @@ impl MmioDevice for Car {
                 hook();
             }
         }
-        if !cpu0_ran
-            && self.cpu0_runs()
-            && let Some(hook) = &self.cpu0_released
-        {
-            hook();
+        if let Some(hook) = &self.cpu_released {
+            (0..CORE_COUNT)
+                .filter(|&core| !ran[core] && self.cpu_runs(core))
+                .for_each(|core| hook(core));
         }
         if register == OSC_FREQ_DET && value & OSC_FREQ_DET_TRIGGER != 0 {
             let windows = u64::from(value & 0xF) + 1;
@@ -932,14 +941,11 @@ mod tests {
 
     #[test]
     fn cpu0_release_as_the_bootloader_does_it() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        let released = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&released);
-        let car = Car::power_on().on_cpu0_released(Box::new(move || {
-            count.fetch_add(1, Ordering::SeqCst);
+        use std::sync::{Arc, Mutex};
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&released);
+        let car = Car::power_on().on_cpu_released(Box::new(move |core| {
+            record.lock().unwrap().push(core);
         }));
         assert_eq!(
             car.read(4, 0x454, 4),
@@ -950,24 +956,30 @@ mod tests {
         // in one write. Bit 29 stays held.
         assert_eq!(car.read(4, 0x360, 4), Some(0x8040_0808));
         car.write(4, 0x440, 4, u64::from(CLK_V_CPUG)).unwrap();
-        assert_eq!(released.load(Ordering::SeqCst), 0);
+        assert!(released.lock().unwrap().is_empty());
         car.write(4, 0x454, 4, 0x4101_0001).unwrap();
-        assert_eq!(released.load(Ordering::SeqCst), 1);
+        assert_eq!(*released.lock().unwrap(), [0]);
         assert_eq!(car.read(4, 0x450, 4), Some(0x20FE_000E));
         // Registers nothing establishes still refuse.
         assert_eq!(car.read(4, 0x5F8, 4), None);
         // Releasing again is no new start; holding and releasing is.
         car.write(4, 0x454, 4, 1).unwrap();
-        assert_eq!(released.load(Ordering::SeqCst), 1);
+        assert_eq!(*released.lock().unwrap(), [0]);
         car.write(4, 0x450, 4, 1).unwrap();
         car.write(4, 0x454, 4, 1).unwrap();
-        assert_eq!(released.load(Ordering::SeqCst), 2);
+        assert_eq!(*released.lock().unwrap(), [0, 0]);
+        // The secure monitor's CPU_ON of core 2 (Atmosphère `ResetCpu`,
+        // `StartCpu`): its CPURESET and CORERESET held, then released.
+        car.write(0, 0x450, 4, 1 << 2 | 1 << 18).unwrap();
+        car.write(0, 0x454, 4, 1 << 2 | 1 << 18).unwrap();
+        assert_eq!(*released.lock().unwrap(), [0, 0, 2]);
     }
 
     #[test]
     fn kernel_entry_has_core0_running() {
         let car = Car::new();
-        assert!(car.cpu0_runs());
+        assert!(car.cpu_runs(0));
+        assert!(!car.cpu_runs(1));
         assert_eq!(car.read(0, 0x450, 4), Some(u64::from(CPUG_RESETS_AT_ENTRY)));
     }
 

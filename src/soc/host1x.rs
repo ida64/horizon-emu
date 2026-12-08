@@ -30,7 +30,10 @@
 //! answer them ([`Channel::command_status`]).
 
 use std::{
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -47,9 +50,10 @@ use crate::{
 };
 
 pub const SYNC_BASE: u64 = 0x5000_2100;
-/// Up to the last register nvservices uses, `SYNCPT_PROT_EN` at
-/// `0x500038dc` (text `0x82110`).
-pub const SYNC_SIZE: u64 = 0x17E0;
+/// Up to [`register::SYNCPT_NON_SECURE_160`], the last register the
+/// secure monitor uses (`SYNCPT_PROT_EN` at `0x500038dc` is the last
+/// nvservices uses, text `0x82110`).
+pub const SYNC_SIZE: u64 = 0x17FC;
 
 /// Level of an interrupt line into the interrupt controller.
 pub type InterruptLine = Box<dyn Fn(bool) + Send + Sync>;
@@ -87,6 +91,12 @@ mod register {
     /// processor stands at, and that method's class and offset.
     pub const CBREAD: u64 = 0xC80;
     pub const CBSTAT: u64 = 0xCC0;
+    /// Which of syncpoints 160 to 191 Non-secure masters may use, a bit
+    /// each: the secure monitor clears bit 0, making the TSEC's syncpoint
+    /// 160 Secure (Atmosphère `tsec::Lock`, at `0x500038F8`). Only Secure
+    /// accesses may write it. \[assumption\] All set after reset, which
+    /// nothing public gives; the monitor only clears its bit.
+    pub const SYNCPT_NON_SECURE_160: u64 = 0x17F8;
 }
 
 /// Which bitmap register, and which of its words, `offset` is.
@@ -269,6 +279,8 @@ pub struct Host1xSync {
     /// The channels, by number.
     channels: Vec<Arc<Channel>>,
     configuration: RegisterFile,
+    /// [`register::SYNCPT_NON_SECURE_160`].
+    non_secure: AtomicU32,
 }
 
 impl Host1xSync {
@@ -282,6 +294,7 @@ impl Host1xSync {
             displays,
             channels,
             configuration: RegisterFile::strict([]),
+            non_secure: AtomicU32::new(u32::MAX),
         }
     }
 
@@ -322,6 +335,7 @@ impl MmioDevice for Host1xSync {
             return value.map(u64::from);
         }
         let value = match offset {
+            SYNCPT_NON_SECURE_160 => self.non_secure.load(Ordering::SeqCst),
             // Their sources are host1x's own errors, of channels and
             // register accesses not modeled here, so nothing is ever
             // pending; INTID 99 stays low.
@@ -340,10 +354,15 @@ impl MmioDevice for Host1xSync {
         Some(value.into())
     }
 
-    fn write(&self, _core: usize, offset: u64, size: u8, value: u64) -> Option<()> {
+    fn write(&self, master: usize, offset: u64, size: u8, value: u64) -> Option<()> {
         use register::*;
         let offset = word(offset, size)?;
         let value = value as u32;
+        if offset == SYNCPT_NON_SECURE_160 {
+            crate::bus::master(master).1.then_some(())?;
+            self.non_secure.store(value, Ordering::SeqCst);
+            return Some(());
+        }
         if CONFIGURATION.contains(&offset) {
             self.configuration.set(offset, value);
             return Some(());
@@ -409,13 +428,19 @@ impl MmioDevice for Host1xSync {
 impl Snapshot for Host1xSync {
     fn save(&self) -> Result<Vec<u8>, SnapshotError> {
         let syncpoints = encode(&*self.syncpoints.state.lock().unwrap())?;
-        encode(&(syncpoints, self.configuration.save()?))
+        encode(&(
+            syncpoints,
+            self.configuration.save()?,
+            self.non_secure.load(Ordering::SeqCst),
+        ))
     }
 
     fn restore(&self, state: &[u8]) -> Result<(), SnapshotError> {
-        let (syncpoints, configuration): (Vec<u8>, Vec<u8>) = decode("host1x", state)?;
+        let (syncpoints, configuration, non_secure): (Vec<u8>, Vec<u8>, u32) =
+            decode("host1x", state)?;
         let syncpoints = decode("host1x syncpoints", &syncpoints)?;
         self.configuration.restore(&configuration)?;
+        self.non_secure.store(non_secure, Ordering::SeqCst);
         *self.syncpoints.state.lock().unwrap() = syncpoints;
         self.syncpoints.tell();
         Ok(())

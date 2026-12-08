@@ -31,9 +31,10 @@ use std::{
 use crate::{
     arm64::{DataAbort, LoadStore, SysReg, SysRegAccess, TranslationRegime, exception_class},
     boot::{self, BootParams, CORE_COUNT, CoreEntry},
-    bus::{Access, Bus, MmioDevice, NoState},
+    bus::{Access, Bus, MmioDevice},
     clock::GuestClock,
-    gic::Gic,
+    el3,
+    gic::{self, Gic},
     hvf::{
         Exit, HvError, Vcpu, VcpuHandle, VcpuState, Vm,
         debug::{BreakpointError, DebugExit, GuestDebug, GuestRegisters},
@@ -42,8 +43,12 @@ use crate::{
     ipc,
     keys::KeySet,
     memory::GuestRam,
+    package2,
     pmu::Pmu,
-    secmon::{self, SecureMonitor, SmcEffect, Unimplemented},
+    secmon::{
+        self, SecureMonitor, SmcEffect, Unimplemented,
+        firmware::{Context, Cores, View},
+    },
     snapshot::Snapshot,
     soc::{
         Panel, Screen, Soc,
@@ -57,13 +62,6 @@ use crate::{
     timer::{PHYSICAL_TIMER_INTID, TimerRegister, Timers},
     uart::{self, Uart},
 };
-
-/// Interrupt controller distributor (`GICD_*`).
-const GIC_DISTRIBUTOR_BASE: u64 = 0x5004_1000;
-/// Interrupt controller CPU interface (`GICC_*`); `GICC_DIR` is in its second page.
-const GIC_CPU_INTERFACE_BASE: u64 = 0x5004_2000;
-const GIC_DISTRIBUTOR_SIZE: u64 = 0x1000;
-const GIC_CPU_INTERFACE_SIZE: u64 = 0x2000;
 
 #[derive(Debug)]
 pub enum MachineError {
@@ -373,7 +371,9 @@ pub enum TraceEvent<'a> {
         arguments: [u64; 8],
         /// `X0`-`X7` the caller resumes with, when it does.
         results: [u64; 8],
-        effect: SmcEffect,
+        /// What the high-level emulated monitor made of it; `None` in a
+        /// machine powered on, whose monitor runs its own code.
+        effect: Option<SmcEffect>,
     },
     /// A thread made a supervisor call.
     SupervisorCall {
@@ -536,13 +536,16 @@ pub enum CoreStop {
     Bpmp {
         pc: u32,
     },
-    /// The secure monitor's cold boot or SC7 resume failed; why is in the
-    /// device notes.
-    ColdBoot,
-    /// The core was powered off for SC7 (`CPU_SUSPEND` in a machine powered
-    /// on): its thread ends, but the machine goes on. It is not reported;
-    /// the warmboot firmware's release of core 0 starts a new thread.
-    Suspended,
+    /// The secure monitor's own code stopped at this address at EL3: an
+    /// instruction or access the emulator does not model, or a state it
+    /// cannot go on from; what it ran into is in the device notes.
+    Monitor {
+        pc: u64,
+    },
+    /// The secure monitor powered the core off (`CPU_OFF`, or `CPU_SUSPEND`
+    /// for SC7): its thread ends, but the machine goes on. It is not
+    /// reported; the core's next release from reset starts a new thread.
+    PoweredOff,
 }
 
 impl fmt::Display for CoreStop {
@@ -631,11 +634,11 @@ impl fmt::Display for CoreStop {
                  {SVC_RETURN:#x}, where the kernel that tracing knows returns from them"
             ),
             Self::Bpmp { pc } => write!(f, "the BPMP stopped at {pc:#010x} (see the note)"),
-            Self::ColdBoot => write!(
+            Self::Monitor { pc } => write!(
                 f,
-                "the secure monitor's cold boot or resume failed (see the note)"
+                "the secure monitor stopped at EL3 at {pc:#x} (see the note)"
             ),
-            Self::Suspended => write!(f, "powered off for SC7"),
+            Self::PoweredOff => write!(f, "powered off by the secure monitor"),
         }
     }
 }
@@ -791,16 +794,28 @@ pub enum Firmware {
     PowerOn(PowerOn),
 }
 
+/// The secure monitor.
+enum Monitor {
+    /// High-level emulated, in a machine started at the kernel, which has
+    /// no boot chain and so no monitor code to run.
+    Emulated(SecureMonitor),
+    /// Its own code on the EL3 interpreter, in a machine powered on: the
+    /// cores' EL3 state, and the console's keys, with which the kernel the
+    /// cold boot enters is taken from package2 for the tools.
+    Firmware { cores: Cores, keys: KeySet },
+}
+
 pub struct Machine {
     // Dropped first: the VM must be gone before the memory it maps, which
     // lives until the last device sharing it is dropped.
     vm: Vm,
     ram: Arc<GuestRam>,
-    /// The kernel: given at kernel entry, set by the secure monitor's cold
-    /// boot in a machine powered on. Breakpoints, symbols and supervisor
-    /// call tracing resolve against it once it is there.
+    /// The kernel: given at kernel entry, taken from package2 when the
+    /// secure monitor's cold boot enters it in a machine powered on.
+    /// Breakpoints, symbols and supervisor call tracing resolve against it
+    /// once it is there.
     image: bpmp::Kernel,
-    secmon: SecureMonitor,
+    monitor: Monitor,
     /// Memory as the security engine, which the monitor drives, reaches it.
     engine_memory: DeviceMemory,
     /// Shared with the TSEC's view of the machine ([`TsecPort`]).
@@ -824,12 +839,14 @@ pub struct Machine {
 impl Machine {
     /// Builds the machine as `firmware` says, no core running. With
     /// [`Firmware::Kernel`] it is in its state at kernel entry, the image
-    /// in DRAM. With [`Firmware::PowerOn`] it is as the boot ROM leaves
-    /// it: the SoC out of reset ([`Soc::new`]), IRAM as the ROM wrote it,
-    /// the BPMP at the bootloader's entry, DRAM empty; its run starts the
-    /// BPMP, and core 0 starts when the bootloader releases it, through
-    /// the secure monitor's cold boot. `emmc` holds the contents of the
-    /// eMMC module, if one is fitted, and `sd_card` those of the microSD
+    /// in DRAM, and its secure monitor high-level emulated. With
+    /// [`Firmware::PowerOn`] it is as the boot ROM leaves it: the SoC out
+    /// of reset ([`Soc::new`]), IRAM as the ROM wrote it, the BPMP at the
+    /// bootloader's entry, DRAM empty; its run starts the BPMP, and each
+    /// CPU-cluster core starts when it is released from reset, into the
+    /// secure monitor's own code ([`crate::el3`]). `emmc` holds the
+    /// contents of the eMMC module, if one is fitted, and `sd_card` those
+    /// of the microSD
     /// card, if one is in the slot. `uart_output` receives what the guest
     /// sends to UART-A.
     pub fn new(
@@ -877,15 +894,15 @@ impl Machine {
         );
         bus.map(
             "interrupt distributor",
-            GIC_DISTRIBUTOR_BASE,
-            GIC_DISTRIBUTOR_SIZE,
-            Box::new(GicDistributor(Arc::clone(&gic))),
+            gic::DISTRIBUTOR_BASE,
+            gic::DISTRIBUTOR_SIZE,
+            Box::new(gic::Distributor(Arc::clone(&gic))),
         );
         bus.map(
             "interrupt CPU interface",
-            GIC_CPU_INTERFACE_BASE,
-            GIC_CPU_INTERFACE_SIZE,
-            Box::new(GicCpuInterface(Arc::clone(&gic))),
+            gic::CPU_INTERFACE_BASE,
+            gic::CPU_INTERFACE_SIZE,
+            Box::new(gic::CpuInterface(Arc::clone(&gic))),
         );
         let soc = Soc::new(
             params,
@@ -908,18 +925,22 @@ impl Machine {
         // Powered on, the interrupt controller comes out of reset and the
         // secure monitor sets it up; started at the kernel, it is as the
         // monitor leaves it.
-        if bpmp.is_some() {
+        let monitor = if bpmp.is_some() {
             gic.reset();
-        }
-        let secmon = SecureMonitor::new(params, keys);
-        secmon.attach_gic(Arc::clone(&gic));
+            Monitor::Firmware {
+                cores: Cores::default(),
+                keys,
+            }
+        } else {
+            Monitor::Emulated(SecureMonitor::new(params, keys))
+        };
 
         Ok(Self {
             vm,
             engine_memory: DeviceMemory::new(&soc.mc, &ram, mc::SMMU_SE_ASID),
             ram,
             image,
-            secmon,
+            monitor,
             bus,
             gic,
             clock,
@@ -1045,8 +1066,10 @@ impl Machine {
         &self.soc.bluetooth
     }
 
-    pub fn secure_monitor(&self) -> &SecureMonitor {
-        &self.secmon
+    /// The kernel's two carveouts as the memory controller has them,
+    /// `(base, size)`; a size of zero is none.
+    pub fn kernel_carveouts(&self) -> [(u64, u64); mc::KERNEL_CARVEOUT_COUNT] {
+        self.soc.mc.kernel_carveouts()
     }
 
     /// Enters the kernel on core 0 and runs until a core stops, the timeout
@@ -1307,24 +1330,20 @@ impl Machine {
         match start {
             Start::Entry(entry) => self.start_vcpu(&vcpu, *entry)?,
             Start::Restored { cpu, .. } => vcpu.load_state(cpu)?,
+            // The monitor's code sets the core up for the kernel.
+            Start::Reset => {}
         }
         Ok(vcpu)
     }
 
-    /// Puts a core where the monitor hands it to the kernel: at `entry`
-    /// with the MMU off and interrupts masked. That is all the kernel
-    /// relies on, when a core first starts and when one starts again
-    /// after having been switched off; the rest of its state it sets up
-    /// itself, so what a core that starts again still holds from before
-    /// does not matter. In a machine powered on, `SCTLR_EL1` is what the
-    /// real monitor leaves ([`bpmp::MONITOR_SCTLR_EL1`]).
+    /// Puts a core where the high-level emulated monitor hands it to the
+    /// kernel: at `entry` with the MMU off and interrupts masked. That is
+    /// all the kernel relies on, when a core first starts and when one
+    /// starts again after having been switched off; the rest of its state
+    /// it sets up itself, so what a core that starts again still holds
+    /// from before does not matter.
     fn start_vcpu(&self, vcpu: &Vcpu, entry: CoreEntry) -> Result<(), HvError> {
-        let sctlr = if self.bpmp.is_some() {
-            bpmp::MONITOR_SCTLR_EL1
-        } else {
-            boot::ENTRY_SCTLR_EL1
-        };
-        vcpu.set_sys_reg(SysReg::SCTLR_EL1, sctlr)?;
+        vcpu.set_sys_reg(SysReg::SCTLR_EL1, boot::ENTRY_SCTLR_EL1)?;
         vcpu.set_pstate(boot::ENTRY_PSTATE)?;
         vcpu.set_pc(entry.pc)?;
         vcpu.set_gpr(0, entry.x0)
@@ -1502,15 +1521,28 @@ impl Machine {
         Some(self.image.get()?.locate_page(&page)? + offset)
     }
 
-    /// Value of a system register whose reads trap to the host.
+    /// Value of a system register whose reads trap to the host. The
+    /// Cortex-A57's implementation-defined control registers are the
+    /// monitor's: what its code wrote, in a machine powered on.
     fn read_system_register(&self, core: usize, register: SysReg) -> Option<u64> {
-        match register {
-            SysReg::CPUACTLR_EL1 => Some(boot::CPUACTLR_EL1),
-            SysReg::CPUECTLR_EL1 => Some(boot::CPUECTLR_EL1),
-            _ => match timer_register(register) {
-                Some(timer) => Some(self.timers.read(core, timer)),
-                None => self.pmus[core].lock().unwrap().read(register),
-            },
+        match (register, &self.monitor) {
+            (SysReg::CPUACTLR_EL1 | SysReg::CPUECTLR_EL1, Monitor::Firmware { cores, .. }) => cores
+                .cores[core]
+                .lock()
+                .unwrap()
+                .implementation_register(register),
+            (SysReg::CPUACTLR_EL1, Monitor::Emulated(_)) => Some(boot::CPUACTLR_EL1),
+            (SysReg::CPUECTLR_EL1, Monitor::Emulated(_)) => Some(boot::CPUECTLR_EL1),
+            _ => self.read_timer_or_pmu(core, register),
+        }
+    }
+
+    /// The counter, the core's physical timer or performance monitor
+    /// register `register`.
+    fn read_timer_or_pmu(&self, core: usize, register: SysReg) -> Option<u64> {
+        match timer_register(register) {
+            Some(timer) => Some(self.timers.read(core, timer)),
+            None => self.pmus[core].lock().unwrap().read(register),
         }
     }
 
@@ -1529,42 +1561,6 @@ fn timer_register(register: SysReg) -> Option<TimerRegister> {
         SysReg::CNTP_CTL_EL0 => Some(TimerRegister::Control),
         SysReg::CNTP_CVAL_EL0 => Some(TimerRegister::CompareValue),
         _ => None,
-    }
-}
-
-struct GicDistributor(Arc<Gic>);
-
-impl MmioDevice for GicDistributor {
-    fn read(&self, core: usize, offset: u64, size: u8) -> Option<u64> {
-        self.0.distributor_read(core, offset, size).map(u64::from)
-    }
-
-    fn write(&self, core: usize, offset: u64, size: u8, value: u64) -> Option<()> {
-        self.0
-            .distributor_write(core, offset, size, u32::try_from(value).ok()?)
-    }
-
-    /// Saved once for the machine, as `gic`.
-    fn snapshot(&self) -> Option<&dyn Snapshot> {
-        Some(&NoState)
-    }
-}
-
-struct GicCpuInterface(Arc<Gic>);
-
-impl MmioDevice for GicCpuInterface {
-    fn read(&self, core: usize, offset: u64, size: u8) -> Option<u64> {
-        self.0.cpu_interface_read(core, offset, size).map(u64::from)
-    }
-
-    fn write(&self, core: usize, offset: u64, size: u8, value: u64) -> Option<()> {
-        self.0
-            .cpu_interface_write(core, offset, size, u32::try_from(value).ok()?)
-    }
-
-    /// Saved once for the machine, as `gic`.
-    fn snapshot(&self) -> Option<&dyn Snapshot> {
-        Some(&NoState)
     }
 }
 
@@ -1655,13 +1651,27 @@ impl CoreSignals {
     /// before it enters the guest: a notification that finds it here does
     /// not kick the vCPU.
     fn wait(&self, core: usize) {
+        self.wait_at_most(core, None);
+    }
+
+    /// [`CoreSignals::wait`], but at most for `limit`.
+    fn wait_at_most(&self, core: usize, limit: Option<Duration>) {
         let signal = &self.0[core];
         let mut state = signal.state.lock().unwrap();
         state.waiting = true;
-        let mut state = signal
-            .wake
-            .wait_while(state, |state| !state.notified)
-            .unwrap();
+        let mut state = match limit {
+            None => signal
+                .wake
+                .wait_while(state, |state| !state.notified)
+                .unwrap(),
+            Some(limit) => {
+                signal
+                    .wake
+                    .wait_timeout_while(state, limit, |state| !state.notified)
+                    .unwrap()
+                    .0
+            }
+        };
         state.notified = false;
         state.waiting = false;
     }
@@ -1701,13 +1711,26 @@ struct PauseState {
 
 /// How a core's thread starts it.
 enum Start {
-    /// Where the monitor hands it to the kernel.
+    /// Where the high-level emulated monitor hands it to the kernel.
     Entry(CoreEntry),
     /// Where it was when a snapshot was taken.
     Restored {
         cpu: Box<VcpuState>,
         debug: Box<GuestRegisters>,
     },
+    /// Out of reset, into the secure monitor's own code.
+    Reset,
+}
+
+/// How a core enters the secure monitor's code.
+#[derive(Clone, Copy)]
+enum Entering {
+    /// From its reset.
+    Reset,
+    /// From the kernel's `SMC #immediate`.
+    Smc(u16),
+    /// From the kernel, by an FIQ.
+    Fiq,
 }
 
 impl Pause {
@@ -1922,9 +1945,9 @@ impl<'env> Session<'env> {
                 state: None,
             });
             // The receiver outlives the scope, so this cannot fail. A core
-            // powered off for SC7 does not end the run: it only stops being
-            // counted.
-            if matches!(report.stop, CoreStop::Suspended) {
+            // the monitor powered off does not end the run: it only stops
+            // being counted.
+            if matches!(report.stop, CoreStop::PoweredOff) {
                 self.started.fetch_sub(1, Ordering::SeqCst);
             } else {
                 let _ = self.reports.send(report);
@@ -1963,36 +1986,52 @@ impl<'env> Session<'env> {
             },
             Err(error) => return failed(error),
         };
+        let from_reset = matches!(start, Start::Reset);
         if let Start::Restored { debug, .. } = start {
             probes.debug.set_guest_registers(*debug);
         }
         machine.signals.attach(core, Some(vcpu.handle()));
-        let stop = loop {
-            if self.stop.load(Ordering::SeqCst) {
-                break CoreStop::Requested;
-            }
-            if machine.pause.requested() {
-                let parked = match vcpu.save_state() {
-                    Ok(cpu) => ParkedCore::Running {
-                        cpu: Box::new(cpu),
-                        debug: Box::new(probes.debug.guest_registers()),
-                    },
+        // From its reset the core runs the monitor first, which takes it to
+        // the kernel.
+        let from_reset = if from_reset {
+            self.enter_monitor(core, &vcpu, &mut probes.debug, Entering::Reset)
+        } else {
+            Ok(None)
+        };
+        let stop = match from_reset {
+            Ok(Some(stop)) => stop,
+            Err(error) => CoreStop::Backend(error),
+            Ok(None) => loop {
+                if self.stop.load(Ordering::SeqCst) {
+                    break CoreStop::Requested;
+                }
+                if machine.pause.requested() {
+                    let parked = match vcpu.save_state() {
+                        Ok(cpu) => ParkedCore::Running {
+                            cpu: Box::new(cpu),
+                            debug: Box::new(probes.debug.guest_registers()),
+                        },
+                        Err(error) => break CoreStop::Backend(error),
+                    };
+                    machine.pause.park(core, parked);
+                    continue;
+                }
+                match self.enter_guest(scope, core, &vcpu, &mut probes) {
+                    Ok(None) => {}
+                    Ok(Some(stop)) => break stop,
                     Err(error) => break CoreStop::Backend(error),
-                };
-                machine.pause.park(core, parked);
-                continue;
-            }
-            match self.enter_guest(scope, core, &vcpu, &mut probes) {
-                Ok(None) => {}
-                Ok(Some(stop)) => break stop,
-                Err(error) => break CoreStop::Backend(error),
-            }
+                }
+            },
         };
         machine.signals.attach(core, None);
-        if let CoreStop::Suspended = stop {
-            // Detached first, so that a thread core 0's release starts next
-            // (which waits for this) never has its signals taken away.
+        if let CoreStop::PoweredOff = stop {
+            // Detached first, so that a thread the core's next release
+            // starts (which waits for this) never has its signals taken
+            // away. A snapshot no longer waits for it.
             self.switches[core].lock().unwrap().0 = false;
+            let mut pause = machine.pause.state.lock().unwrap();
+            pause.threads[core] = false;
+            machine.pause.changed.notify_all();
             return CoreReport {
                 core,
                 stop,
@@ -2021,6 +2060,12 @@ impl<'env> Session<'env> {
         vcpu: &Vcpu,
         probes: &mut Probes,
     ) -> Result<Option<CoreStop>, HvError> {
+        // An FIQ is the secure monitor's (a Group 0 interrupt): it takes
+        // the core whatever the kernel's PSTATE masks, before the kernel
+        // runs on.
+        if self.machine.gic.fiq_asserted(core) {
+            return self.enter_monitor(core, vcpu, &mut probes.debug, Entering::Fiq);
+        }
         if let Some(stop) = self.arm(vcpu, probes)? {
             return Ok(Some(stop));
         }
@@ -2428,7 +2473,9 @@ impl<'env> Session<'env> {
             } => (syndrome, physical_address, virtual_address),
         };
         match exception_class(syndrome) {
-            exception_class::SMC64 => self.secure_monitor_call(scope, core, vcpu, syndrome as u16),
+            exception_class::SMC64 => {
+                self.secure_monitor_call(scope, core, vcpu, debug, syndrome as u16)
+            }
             exception_class::SYSTEM_REGISTER => {
                 self.system_register(core, vcpu, debug, SysRegAccess::from_syndrome(syndrome))
             }
@@ -2467,10 +2514,177 @@ impl<'env> Session<'env> {
     fn wait_for_interrupt(&self, core: usize) {
         let machine = self.machine;
         while !machine.gic.irq_asserted(core)
+            && !machine.gic.fiq_asserted(core)
             && !self.stop.load(Ordering::SeqCst)
             && !machine.pause.requested()
         {
             machine.signals.wait(core);
+        }
+    }
+
+    /// Counts a secure monitor call and traces it as asked.
+    fn record_call(
+        &self,
+        core: usize,
+        immediate: u16,
+        arguments: [u64; 8],
+        results: [u64; 8],
+        effect: Option<SmcEffect>,
+    ) {
+        let name = secmon::function_name(immediate, arguments[0] as u32);
+        *self.smc_counts.lock().unwrap().entry(name).or_default() += 1;
+        if self.options.trace_smc {
+            (self.options.trace)(TraceEvent::SecureMonitorCall {
+                core,
+                immediate,
+                arguments,
+                results,
+                effect,
+            });
+        }
+    }
+
+    /// Runs the secure monitor's own code on `core`, in a machine powered
+    /// on, entered `how`: from the core's reset, or from the kernel's
+    /// `SMC` the vCPU is on. The kernel's registers go into the monitor
+    /// and, when it returns to the kernel, back into the vCPU with where
+    /// and how it returns. `Ok(Some(_))` if the core does not go back to
+    /// the kernel: the monitor powered it off, the machine is stopping, or
+    /// the monitor's code stopped on something not modelled.
+    fn enter_monitor(
+        &self,
+        core: usize,
+        vcpu: &Vcpu,
+        debug: &mut GuestDebug,
+        how: Entering,
+    ) -> Result<Option<CoreStop>, HvError> {
+        let machine = self.machine;
+        let Monitor::Firmware { cores, keys } = &machine.monitor else {
+            unreachable!("only a machine powered on runs the monitor's code");
+        };
+        let blocks = machine
+            .soc
+            .boot
+            .as_ref()
+            .expect("a machine powered on has the boot blocks");
+        let mut cpu = cores.cores[core].lock().unwrap();
+        let mut view = View {
+            core,
+            ram: &machine.ram,
+            bus: &machine.bus,
+            gic: &machine.gic,
+            sb: &blocks.sb,
+            flow: &blocks.flow,
+            pmc: &machine.soc.pmc,
+            cluster: &cores.cluster,
+            context: Hosted {
+                session: self,
+                core,
+                vcpu,
+                debug,
+                error: None,
+            },
+        };
+        match how {
+            Entering::Reset => {
+                if let Err(why) = cpu.reset(&mut view, true) {
+                    machine
+                        .soc
+                        .notes
+                        .add(format!("core {core} out of reset: {why}"));
+                    return Ok(Some(CoreStop::Monitor { pc: 0 }));
+                }
+            }
+            Entering::Smc(_) | Entering::Fiq => {
+                for (index, register) in (0u8..).zip(&mut cpu.x) {
+                    *register = vcpu.gpr(index)?;
+                }
+                cpu.sp_el0 = vcpu.sys_reg(SysReg::SP_EL0)?;
+                let pstate = vcpu.pstate()?;
+                if let Entering::Smc(immediate) = how {
+                    // An SMC trapped to the hypervisor reports the SMC
+                    // itself as the return address; taken to EL3, the next
+                    // instruction.
+                    let preferred_return = vcpu.pc()?.wrapping_add(4);
+                    let syndrome = el3::Core::smc_syndrome(immediate);
+                    cpu.take_from_lower(&mut view, syndrome, preferred_return, pstate);
+                } else if cpu.takes_fiqs() {
+                    cpu.take_fiq_from_lower(&mut view, vcpu.pc()?, pstate);
+                } else {
+                    machine.soc.notes.add(format!(
+                        "an FIQ for core {core}, which the secure monitor does not take \
+                         (SCR_EL3.FIQ clear): not modelled"
+                    ));
+                    return Ok(Some(CoreStop::Monitor { pc: cpu.pc }));
+                }
+            }
+        }
+        let exit = cpu.run(&mut view);
+        if let Some(error) = view.context.error.take() {
+            return Err(error);
+        }
+        match exit {
+            el3::Exit::Lower => {
+                for (index, &register) in (0u8..).zip(&cpu.x) {
+                    vcpu.set_gpr(index, register)?;
+                }
+                vcpu.set_sys_reg(SysReg::SP_EL0, cpu.sp_el0)?;
+                vcpu.set_pc(cpu.elr())?;
+                vcpu.set_pstate(cpu.spsr())?;
+                if matches!(how, Entering::Reset) && machine.image.get().is_none() {
+                    self.take_kernel(keys, cpu.elr());
+                }
+                Ok(None)
+            }
+            el3::Exit::PoweredDown => Ok(Some(CoreStop::PoweredOff)),
+            el3::Exit::Stopped => Ok(Some(CoreStop::Requested)),
+            el3::Exit::Fault(fault) => {
+                machine
+                    .soc
+                    .notes
+                    .add(format!("secure monitor on core {core}: {fault}"));
+                Ok(Some(CoreStop::Monitor { pc: fault.pc }))
+            }
+        }
+    }
+
+    /// Makes the kernel the monitor's cold boot entered at `entry` the
+    /// machine's ([`bpmp::Kernel`]): package2 as the NX bootloader left it
+    /// in DRAM, which the monitor leaves there, unpacked as the monitor
+    /// does and checked against what it placed. Breakpoints, symbols and
+    /// supervisor call tracing resolve against it from then on; if it
+    /// cannot be had, a note says why and they have none.
+    fn take_kernel(&self, keys: &KeySet, entry: u64) {
+        let machine = self.machine;
+        let mut loaded = vec![0; package2::LOADED_SIZE_LIMIT];
+        let kernel = machine
+            .ram
+            .read(package2::LOADED_ADDRESS, &mut loaded)
+            .ok_or_else(|| "package2's place is not DRAM".to_string())
+            .and_then(|()| package2::unpack(&loaded, keys).map_err(|error| error.to_string()))
+            .and_then(|unpacked| {
+                unpacked
+                    .into_kernel_image()
+                    .map_err(|error| error.to_string())
+            })
+            .and_then(|kernel| {
+                let placed = machine.ram.equals(entry, kernel.bytes()) == Some(true);
+                if kernel.load_address() != entry || !placed {
+                    return Err(format!(
+                        "package2's kernel, at {:#x}, is not what was entered",
+                        kernel.load_address()
+                    ));
+                }
+                Ok(kernel)
+            });
+        match kernel {
+            Ok(kernel) => {
+                machine.image.set(kernel);
+            }
+            Err(why) => machine.soc.notes.add(format!(
+                "no kernel image for the tools from the secure monitor's entry at {entry:#x}: \
+                 {why}"
+            )),
         }
     }
 
@@ -2479,31 +2693,32 @@ impl<'env> Session<'env> {
         scope: &'scope thread::Scope<'scope, 'env>,
         core: usize,
         vcpu: &Vcpu,
+        debug: &mut GuestDebug,
         immediate: u16,
     ) -> Result<Option<CoreStop>, HvError> {
         self.note_kernel_view(vcpu)?;
         let mut registers = argument_registers(vcpu)?;
         let arguments = registers;
         let machine = self.machine;
-        let effect = machine.secmon.call(
+        let secmon = match &machine.monitor {
+            Monitor::Emulated(secmon) => secmon,
+            Monitor::Firmware { .. } => {
+                let stop = self.enter_monitor(core, vcpu, debug, Entering::Smc(immediate))?;
+                if stop.is_none() {
+                    registers = argument_registers(vcpu)?;
+                }
+                self.record_call(core, immediate, arguments, registers, None);
+                return Ok(stop);
+            }
+        };
+        let effect = secmon.call(
             core,
             immediate,
             &mut registers,
             &machine.bus,
             &machine.engine_memory,
         );
-
-        let name = secmon::function_name(immediate, arguments[0] as u32);
-        *self.smc_counts.lock().unwrap().entry(name).or_default() += 1;
-        if self.options.trace_smc {
-            (self.options.trace)(TraceEvent::SecureMonitorCall {
-                core,
-                immediate,
-                arguments,
-                results: registers,
-                effect,
-            });
-        }
+        self.record_call(core, immediate, arguments, registers, Some(effect));
 
         let restart = match effect {
             SmcEffect::Panic { code } => return Ok(Some(CoreStop::KernelPanic { code })),
@@ -2536,16 +2751,6 @@ impl<'env> Session<'env> {
                 }
                 (self.options.trace)(TraceEvent::Woke { core });
                 CoreEntry::secondary(entry, context)
-            }
-            SmcEffect::SystemSuspend => {
-                // The monitor prepared SC7 and restarted the BPMP on its
-                // stub; core 0 is off. It is no longer a thread a snapshot
-                // waits for, and starts again only when the warmboot
-                // firmware releases it (`Session::start_cold_boot`).
-                let mut pause = machine.pause.state.lock().unwrap();
-                pause.threads[core] = false;
-                machine.pause.changed.notify_all();
-                return Ok(Some(CoreStop::Suspended));
             }
             SmcEffect::Resume | SmcEffect::StartCore { .. } => {
                 for (index, &register) in registers.iter().enumerate() {
@@ -2768,4 +2973,86 @@ fn argument_registers(vcpu: &Vcpu) -> Result<[u64; 8], HvError> {
         *register = vcpu.gpr(index as u8)?;
     }
     Ok(registers)
+}
+
+/// Longest a core in the secure monitor's `WFE` or `WFI` waits before it
+/// looks again (another core's `SEV` or an interrupt ends it sooner).
+const MONITOR_IDLE: Duration = Duration::from_micros(100);
+
+/// `CNTFRQ_EL0`, which the monitor sets to the counter's frequency.
+const CNTFRQ_EL0: SysReg = SysReg::new(3, 3, 14, 0, 0);
+
+/// What a core's vCPU gives the secure monitor's code: the kernel's
+/// system and SIMD registers, which the framework holds, its debug
+/// registers, which [`GuestDebug`] shadows, and the counter, timer and
+/// performance monitor registers, which the machine emulates.
+struct Hosted<'a, 'env> {
+    session: &'a Session<'env>,
+    core: usize,
+    vcpu: &'a Vcpu<'a>,
+    debug: &'a mut GuestDebug,
+    /// The first framework error, which ends the core's run.
+    error: Option<HvError>,
+}
+
+impl Hosted<'_, '_> {
+    fn failed(&mut self, error: HvError) {
+        self.error.get_or_insert(error);
+    }
+}
+
+impl Context for Hosted<'_, '_> {
+    fn read_system_register(&mut self, register: SysReg) -> Option<u64> {
+        if register == CNTFRQ_EL0 {
+            return Some(crate::timer::COUNTER_HZ);
+        }
+        let machine = self.session.machine;
+        self.debug
+            .read_register(register)
+            .or_else(|| machine.read_timer_or_pmu(self.core, register))
+            .or_else(|| self.vcpu.sys_reg(register).ok())
+    }
+
+    fn write_system_register(&mut self, register: SysReg, value: u64) -> Option<()> {
+        if register == CNTFRQ_EL0 {
+            // The counter runs at that frequency, which nothing else sets.
+            return (value == crate::timer::COUNTER_HZ).then_some(());
+        }
+        let machine = self.session.machine;
+        self.debug
+            .write_register(register, value)
+            .or_else(|| machine.write_system_register(self.core, register, value))
+            .or_else(|| self.vcpu.set_sys_reg(register, value).ok())
+    }
+
+    fn simd_register(&mut self, index: u8) -> u128 {
+        match self.vcpu.simd_reg(index) {
+            Ok(value) => value,
+            Err(error) => {
+                self.failed(error);
+                0
+            }
+        }
+    }
+
+    fn set_simd_register(&mut self, index: u8, value: u128) {
+        if let Err(error) = self.vcpu.set_simd_reg(index, value) {
+            self.failed(error);
+        }
+    }
+
+    fn idle(&mut self) {
+        self.session
+            .machine
+            .signals
+            .wait_at_most(self.core, Some(MONITOR_IDLE));
+    }
+
+    fn signal(&self, core: usize) {
+        self.session.machine.signals.notify(core);
+    }
+
+    fn stop_requested(&mut self) -> bool {
+        self.session.stop.load(Ordering::SeqCst) || self.error.is_some()
+    }
 }

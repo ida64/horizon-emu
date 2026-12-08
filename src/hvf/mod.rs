@@ -283,6 +283,24 @@ impl<'vm> Vcpu<'vm> {
         })
     }
 
+    /// `V<index>` (`Q<index>`), 0 to 31.
+    pub fn simd_reg(&self, index: u8) -> Result<u128, HvError> {
+        let mut value = [0u8; 16];
+        // SAFETY: the vCPU is live and owned by this thread; `value` is a
+        // valid 16-byte buffer, the size of the register.
+        check("hv_vcpu_get_simd_fp_reg", unsafe {
+            sys::hv_vcpu_get_simd_fp_reg(self.id, index.into(), value.as_mut_ptr().cast())
+        })?;
+        Ok(u128::from_le_bytes(value))
+    }
+
+    pub fn set_simd_reg(&self, index: u8, value: u128) -> Result<(), HvError> {
+        // SAFETY: the vCPU is live and owned by this thread.
+        check("hv_vcpu_set_simd_fp_reg", unsafe {
+            sys::hv_vcpu_set_simd_fp_reg_bytes(self.id, index.into(), value.to_le_bytes())
+        })
+    }
+
     /// Everything of the core's architectural state that a running guest
     /// can have changed and Hypervisor.framework holds: the general and
     /// SIMD registers, PSTATE, FPCR/FPSR and [`SAVED_SYS_REGS`]. Not the
@@ -297,14 +315,8 @@ impl<'vm> Vcpu<'vm> {
         state.cpsr = self.pstate()?;
         state.fpcr = self.reg("hv_vcpu_get_reg(FPCR)", sys::HV_REG_FPCR)?;
         state.fpsr = self.reg("hv_vcpu_get_reg(FPSR)", sys::HV_REG_FPSR)?;
-        for (index, register) in (0u32..).zip(&mut state.q) {
-            let mut value = [0u8; 16];
-            // SAFETY: the vCPU is live and owned by this thread; `value`
-            // is a valid 16-byte buffer, the size of the register.
-            check("hv_vcpu_get_simd_fp_reg", unsafe {
-                sys::hv_vcpu_get_simd_fp_reg(self.id, index, value.as_mut_ptr().cast())
-            })?;
-            *register = u128::from_le_bytes(value);
+        for (index, register) in (0u8..).zip(&mut state.q) {
+            *register = self.simd_reg(index)?;
         }
         state.sys = SAVED_SYS_REGS
             .iter()
@@ -322,11 +334,8 @@ impl<'vm> Vcpu<'vm> {
         self.set_pstate(state.cpsr)?;
         self.set_reg(sys::HV_REG_FPCR, state.fpcr)?;
         self.set_reg(sys::HV_REG_FPSR, state.fpsr)?;
-        for (index, &register) in (0u32..).zip(&state.q) {
-            // SAFETY: the vCPU is live and owned by this thread.
-            check("hv_vcpu_set_simd_fp_reg", unsafe {
-                sys::hv_vcpu_set_simd_fp_reg_bytes(self.id, index, register.to_le_bytes())
-            })?;
+        for (index, &register) in (0u8..).zip(&state.q) {
+            self.set_simd_reg(index, register)?;
         }
         for &(register, value) in &state.sys {
             self.set_sys_reg(SysReg(register), value)?;

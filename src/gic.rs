@@ -20,14 +20,15 @@
 //! - A Group 0 interrupt's bits and fields read as zero and ignore writes,
 //!   an SGI request does not reach a CPU that has the SGI in Group 0
 //!   (specification 4.3), and a Group 0 interrupt is never signaled as an
-//!   IRQ: it would be the secure monitor's FIQ, which is not modelled. In
-//!   a machine started at the kernel no interrupt is in Group 0
+//!   IRQ: it is the secure monitor's FIQ ([`Gic::fiq_asserted`]). In a
+//!   machine started at the kernel no interrupt is in Group 0
 //!   ([`Gic::new`]); in one powered on, the controller starts from reset
-//!   and the high-level emulated secure monitor makes the Secure writes
-//!   of its set-up ([`Gic::secure_distributor_write`],
-//!   [`Gic::secure_cpu_interface_write`]), which leave interrupts 28
-//!   (per CPU), 77 (the activity monitor) and 90 (the security engine) in
-//!   Group 0. No device here drives those three.
+//!   and the secure monitor's own code makes the Secure accesses of its
+//!   set-up and FIQ handler ([`Gic::secure_distributor_write`],
+//!   [`Gic::secure_cpu_interface_write`],
+//!   [`Gic::secure_cpu_interface_read`]), which leave interrupts 28 (per
+//!   CPU), 77 (the activity monitor) and 90 (the security engine) in
+//!   Group 0. Of those only the security engine is driven here.
 //! - `GICD_CTLR` and `GICC_CTLR` are the Non-secure copies: bit 0 enables
 //!   Group 1, and `GICC_CTLR` further holds only the two bypass disables and
 //!   `EOImodeNS`.
@@ -89,7 +90,10 @@ use std::sync::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::snapshot::{Snapshot, SnapshotError, decode, encode};
+use crate::{
+    bus::{MmioDevice, NoState},
+    snapshot::{Snapshot, SnapshotError, decode, encode},
+};
 
 /// Interrupt IDs the Tegra X1 distributor implements (`GICD_TYPER.ITLinesNumber` = 6).
 pub const INTERRUPT_COUNT: u32 = 224;
@@ -126,8 +130,11 @@ const SECURE_MIN_BINARY_POINT: u8 = 2;
 /// which the Non-secure copy shows as bit 0; `CBPR`; the Group 1 bypass
 /// disables and `EOImodeNS`, which it shows as bits 5, 6 and 9. The other
 /// bits are Secure only.
+const SECURE_CONTROL_ENABLE_GROUP0: u32 = 1 << 0;
 const SECURE_CONTROL_ENABLE_GROUP1: u32 = 1 << 1;
+const SECURE_CONTROL_FIQ_ENABLE: u32 = 1 << 3;
 const SECURE_CONTROL_CBPR: u32 = 1 << 4;
+const SECURE_CONTROL_EOI_MODE_S: u32 = 1 << 9;
 const SECURE_CONTROL_ALIASED: [(u32, u32); 4] = [
     (SECURE_CONTROL_ENABLE_GROUP1, CONTROL_ENABLE_GROUP1),
     (1 << 7, CONTROL_FIQ_BYPASS_DISABLE_GROUP1),
@@ -220,10 +227,10 @@ struct Interrupt {
     /// CPU interfaces an SPI is forwarded to.
     targets: u8,
     /// In Group 0, the secure world's: Non-secure accesses read its fields
-    /// as zero and cannot change them, and it is never signaled as an IRQ
-    /// (it would be the secure monitor's FIQ). Every implemented interrupt
-    /// is in Group 0 after reset; the secure monitor moves the ones the
-    /// kernel owns to Group 1 ([`Gic::secure_distributor_write`]).
+    /// as zero and cannot change them, and it is signaled as an FIQ, the
+    /// secure monitor's, never as an IRQ. Every implemented interrupt is in
+    /// Group 0 after reset; the secure monitor moves the ones the kernel
+    /// owns to Group 1 ([`Gic::secure_distributor_write`]).
     group0: bool,
 }
 
@@ -257,11 +264,15 @@ struct Cpu {
     sgi_sources: [u8; SGI_COUNT],
     /// The bits of the Secure `GICC_CTLR` that have no Non-secure alias
     /// (`EnableGrp0`, `AckCtl`, `FIQEn`, `CBPR`, the Group 0 bypass
-    /// disables, `EOImodeS`): stored for the secure monitor, acting only
-    /// through `CBPR` on [`Self::binary_point`].
+    /// disables, `EOImodeS`), for the secure monitor; `EnableGrp0` and
+    /// `FIQEn` decide whether Group 0 interrupts are signaled as FIQs
+    /// ([`State::fiq_signaled`]), `CBPR` acts on [`Self::binary_point`].
     secure_control: u32,
     /// The Secure `GICC_BPR`.
     secure_binary_point: u8,
+    /// The Group 0 interrupt the processor acknowledged and has not yet
+    /// completed ([`State::acknowledge_group0`]).
+    secure_active: Option<u16>,
 }
 
 impl Cpu {
@@ -279,6 +290,7 @@ impl Cpu {
             sgi_sources: [0; SGI_COUNT],
             secure_control: 0,
             secure_binary_point: SECURE_MIN_BINARY_POINT,
+            secure_active: None,
         }
     }
 
@@ -318,6 +330,18 @@ impl Cpu {
             && self
                 .running_priority()
                 .is_none_or(|running| self.group_priority(priority) < running)
+    }
+
+    /// `GICC_PMR` in the Secure view. The Non-secure view holds a mask of
+    /// `0x80` or above shifted left by one (see
+    /// [`State::secure_cpu_interface_write`]); its reset value, 0, masks
+    /// everything in both.
+    fn secure_priority_mask(&self) -> u8 {
+        if self.priority_mask == 0 {
+            0
+        } else {
+            0x80 | self.priority_mask >> 1
+        }
     }
 }
 
@@ -876,13 +900,27 @@ impl State {
         Some(())
     }
 
-    /// A Secure word read by `core` of the distributor register at
-    /// `offset`, for the read-modify-writes of
-    /// [`Self::secure_distributor_write`]'s registers: those registers as
-    /// the Secure view shows them, Group 1 priorities as the Secure value
-    /// (the Non-secure view shifted right by one, bit 7 set). Others: `None`.
-    fn secure_distributor_read(&self, core: usize, offset: usize) -> Option<u32> {
-        if !offset.is_multiple_of(4) {
+    /// Whether a Secure distributor access of `size` bytes at `offset`
+    /// has a width the specification permits (4.1.4) and the Secure
+    /// accessors model: aligned words everywhere, single bytes of the
+    /// priority and target registers.
+    fn secure_width(offset: usize, size: usize) -> bool {
+        let bytes = (gicd::IPRIORITYR..gicd::IPRIORITYR_END).contains(&offset)
+            || (gicd::ITARGETSR..gicd::ITARGETSR_END).contains(&offset);
+        match size {
+            4 => offset.is_multiple_of(4),
+            1 => bytes,
+            _ => false,
+        }
+    }
+
+    /// A Secure read by `core` of the distributor register at `offset`,
+    /// for the read-modify-writes of [`Self::secure_distributor_write`]'s
+    /// registers: those registers as the Secure view shows them, Group 1
+    /// priorities as the Secure value (the Non-secure view shifted right
+    /// by one, bit 7 set). Others: `None`.
+    fn secure_distributor_read(&self, core: usize, offset: usize, size: usize) -> Option<u32> {
+        if !Self::secure_width(offset, size) {
             return None;
         }
         let bitmap = |bit: &dyn Fn(&Interrupt) -> bool| {
@@ -892,7 +930,7 @@ impl State {
             })
         };
         let bytes = |byte: &dyn Fn(usize) -> u8| {
-            (0..4).fold(0, |value, index| {
+            (0..size).fold(0, |value, index| {
                 value | u32::from(byte(index)) << (8 * index)
             })
         };
@@ -925,16 +963,25 @@ impl State {
         })
     }
 
-    /// A Secure word write by `core` to the distributor, as the secure
+    /// A Secure write by `core` to the distributor, as the secure
     /// monitor makes them: `GICD_CTLR` (bit 0 `EnableGrp0`, bit 1 the
     /// Non-secure `EnableGrp1`), `GICD_IGROUPRn` (a bit per interrupt,
-    /// set for Group 1), the enable registers and `GICD_ICFGRn` of either
-    /// group, and the priority and target bytes. A priority byte of a Group
-    /// 1 interrupt is kept as the Non-secure view shows it, the Secure value
-    /// shifted left by one (specification 3.5.1); one of a Group 0
-    /// interrupt as the Secure value. Other registers: `None`, not modelled.
-    fn secure_distributor_write(&mut self, core: usize, offset: usize, value: u32) -> Option<()> {
-        if !offset.is_multiple_of(4) {
+    /// set for Group 1), the enable and pending registers and
+    /// `GICD_ICFGRn` of either group (the monitor makes the kernel's
+    /// security engine interrupt pending when an asynchronous operation is
+    /// done), and the priority and target bytes. A priority byte of a
+    /// Group 1 interrupt is kept as the Non-secure view shows it, the
+    /// Secure value shifted left by one (specification 3.5.1); one of a
+    /// Group 0 interrupt as the Secure value. Other registers: `None`, not
+    /// modelled.
+    fn secure_distributor_write(
+        &mut self,
+        core: usize,
+        offset: usize,
+        size: usize,
+        value: u32,
+    ) -> Option<()> {
+        if !Self::secure_width(offset, size) {
             return None;
         }
         match offset {
@@ -961,7 +1008,7 @@ impl State {
                 });
             }
             gicd::IPRIORITYR..gicd::IPRIORITYR_END => {
-                for (index, byte) in value.to_le_bytes().into_iter().enumerate() {
+                for (index, byte) in value.to_le_bytes().into_iter().take(size).enumerate() {
                     let intid = offset - gicd::IPRIORITYR + index;
                     if let Some(interrupt) = self.interrupt_mut(core, intid) {
                         interrupt.priority = if interrupt.group0 {
@@ -974,7 +1021,7 @@ impl State {
             }
             gicd::ITARGETSR..gicd::ITARGETSR_END => {
                 let cpu_mask = self.cpu_mask();
-                for (index, byte) in value.to_le_bytes().into_iter().enumerate() {
+                for (index, byte) in value.to_le_bytes().into_iter().take(size).enumerate() {
                     if let Some(spi) = self.spi_mut(offset - gicd::ITARGETSR + index) {
                         spi.targets = byte & cpu_mask;
                     }
@@ -982,6 +1029,16 @@ impl State {
             }
             gicd::ICFGR..gicd::PPISR => {
                 self.write_configuration((offset - gicd::ICFGR) / 4, value, true);
+            }
+            gicd::ISPENDR..gicd::ICPENDR => {
+                self.update_selected(core, offset, value, SGI_COUNT, true, |interrupt| {
+                    interrupt.latched = true;
+                });
+            }
+            gicd::ICPENDR..gicd::ISACTIVER => {
+                self.update_selected(core, offset, value, SGI_COUNT, true, |interrupt| {
+                    interrupt.latched = false;
+                });
             }
             _ => return None,
         }
@@ -1012,11 +1069,146 @@ impl State {
             gicc::BPR => {
                 cpu.secure_binary_point = (value as u8 & 0b111).max(SECURE_MIN_BINARY_POINT);
             }
+            gicc::EOIR => return self.end_of_group0_interrupt(core, value),
             _ => return None,
         }
         if cpu.common_binary_point() {
             cpu.binary_point = (cpu.secure_binary_point + 1).clamp(MIN_BINARY_POINT, 7);
         }
+        Some(())
+    }
+
+    /// A Secure read of `core`'s CPU interface, as the secure monitor's
+    /// FIQ handler makes them (exosphere `gic::GetInterruptRequestId`):
+    /// `GICC_IAR` acknowledges the Group 0 interrupt [`Self::fiq_signaled`]
+    /// offers and reads its ID, or 1023 with none (with `AckCtl` clear a
+    /// pending Group 1 interrupt would read 1022, not modelled);
+    /// `GICC_HPPIR` reads that ID without acknowledging it; `GICC_CTLR`
+    /// and `GICC_PMR` read back what the Secure writes left. Other
+    /// registers: `None`, not modelled.
+    fn secure_cpu_interface_read(&mut self, core: usize, offset: usize) -> Option<u32> {
+        let cpu = &self.cpus[core];
+        Some(match offset {
+            gicc::CTLR => SECURE_CONTROL_ALIASED
+                .iter()
+                .filter(|&&(_, alias)| cpu.control & alias != 0)
+                .fold(cpu.secure_control, |control, &(secure, _)| control | secure),
+            gicc::PMR => u32::from(cpu.secure_priority_mask()),
+            gicc::IAR => self.acknowledge_group0(core),
+            gicc::HPPIR => self
+                .fiq_signaled(core)
+                .map_or(SPURIOUS_INTID, |intid| self.identify(core, intid)),
+            _ => return None,
+        })
+    }
+
+    /// The highest-priority Group 0 interrupt pending for `core`: enabled,
+    /// pending, not active and targeted at it, the lowest priority value,
+    /// then the lowest ID.
+    fn highest_group0(&self, core: usize) -> Option<(u8, usize)> {
+        let cpu = &self.cpus[core];
+        let private = cpu
+            .private
+            .iter()
+            .enumerate()
+            .filter(|&(intid, interrupt)| {
+                let pending = match cpu.sgi_sources.get(intid) {
+                    Some(&sources) => sources != 0,
+                    None => interrupt.pending(),
+                };
+                interrupt.group0 && pending && interrupt.enabled && !interrupt.active
+            });
+        let shared = self
+            .spis
+            .iter()
+            .enumerate()
+            .map(|(index, spi)| (PRIVATE_COUNT + index, spi))
+            .filter(|(_, spi)| {
+                spi.group0
+                    && spi.targets & (1 << core) != 0
+                    && spi.enabled
+                    && !spi.active
+                    && spi.pending()
+            });
+        private
+            .chain(shared)
+            .map(|(intid, interrupt)| (interrupt.priority, intid))
+            .min()
+    }
+
+    /// The Group 0 interrupt `core`'s CPU interface signals to its
+    /// processor as an FIQ: with Group 0 forwarded by the distributor and
+    /// enabled and signaled as FIQs by the CPU interface (`EnableGrp0`,
+    /// `FIQEn`), the highest pending one below the Secure priority mask,
+    /// unless a Group 0 interrupt the processor acknowledged is still
+    /// active. \[assumption\] Group 0 interrupts do not preempt each other:
+    /// the secure monitor gives each the highest priority, 0, and only a
+    /// higher one preempts (specification 3.3); nor are they preempted by
+    /// Group 1 ones, whose priorities are all lower in the Secure view.
+    fn fiq_signaled(&self, core: usize) -> Option<usize> {
+        let cpu = &self.cpus[core];
+        let enabled = SECURE_CONTROL_ENABLE_GROUP0 | SECURE_CONTROL_FIQ_ENABLE;
+        if !self.group0_forwarding
+            || cpu.secure_control & enabled != enabled
+            || cpu.secure_active.is_some()
+        {
+            return None;
+        }
+        self.highest_group0(core)
+            .filter(|&(priority, _)| priority < cpu.secure_priority_mask())
+            .map(|(_, intid)| intid)
+    }
+
+    /// The cores whose CPU interfaces signal an FIQ, a bit each.
+    fn fiq_signaling(&self) -> u8 {
+        if !self.group0_forwarding {
+            return 0;
+        }
+        (0..self.cpus.len())
+            .filter(|&core| self.fiq_signaled(core).is_some())
+            .fold(0, |cores, core| cores | 1 << core)
+    }
+
+    /// Secure read of `GICC_IAR`: the signaled Group 0 interrupt becomes
+    /// active and loses the pending state this acknowledgement accounts
+    /// for.
+    fn acknowledge_group0(&mut self, core: usize) -> u32 {
+        let Some(intid) = self.fiq_signaled(core) else {
+            return SPURIOUS_INTID;
+        };
+        let value = self.identify(core, intid);
+        let cpu = &mut self.cpus[core];
+        cpu.secure_active = Some(intid as u16);
+        if let Some(sources) = cpu.sgi_sources.get_mut(intid) {
+            *sources &= *sources - 1;
+        }
+        let interrupt = self
+            .interrupt_mut(core, intid)
+            .expect("only implemented interrupts are forwarded");
+        interrupt.latched = false;
+        interrupt.active = true;
+        value
+    }
+
+    /// Secure write of `GICC_EOIR`: completes and deactivates the Group 0
+    /// interrupt `core` acknowledged. `None`: `EOImodeS`, which leaves
+    /// deactivation to `GICC_DIR`, or an ID that is not the active one
+    /// (UNPREDICTABLE), neither modelled.
+    fn end_of_group0_interrupt(&mut self, core: usize, value: u32) -> Option<()> {
+        let intid = (value & INTID_FIELD) as usize;
+        if intid >= FIRST_SPECIAL_INTID {
+            return Some(());
+        }
+        let cpu = &mut self.cpus[core];
+        if cpu.secure_control & SECURE_CONTROL_EOI_MODE_S != 0
+            || cpu.secure_active != Some(intid as u16)
+        {
+            return None;
+        }
+        cpu.secure_active = None;
+        self.interrupt_mut(core, intid)
+            .expect("an acknowledged interrupt exists")
+            .active = false;
         Some(())
     }
 
@@ -1087,6 +1279,8 @@ pub struct Gic {
     /// order of `irq_raised` calls follow the order of state changes; read
     /// without the lock because every vCPU entry samples it.
     outputs: Box<[AtomicBool]>,
+    /// FIQ output per core, kept as `outputs` is.
+    fiq_outputs: Box<[AtomicBool]>,
     irq_raised: Box<dyn Fn(usize) + Send + Sync>,
 }
 
@@ -1097,7 +1291,8 @@ impl Gic {
     /// A machine powered on from the boot ROM [`Self::reset`]s it first.
     ///
     /// `irq_raised(core)` is invoked, with no internal lock held, every time
-    /// the IRQ output to `core` has gone from deasserted to asserted.
+    /// the IRQ or the FIQ output to `core` has gone from deasserted to
+    /// asserted.
     ///
     /// # Panics
     /// If `core_count` is not between 1 and 8, the range GICv2 supports.
@@ -1109,6 +1304,7 @@ impl Gic {
         Self {
             state: Mutex::new(State::new(core_count)),
             outputs: (0..core_count).map(|_| AtomicBool::new(false)).collect(),
+            fiq_outputs: (0..core_count).map(|_| AtomicBool::new(false)).collect(),
             irq_raised,
         }
     }
@@ -1129,9 +1325,13 @@ impl Gic {
             let (result, changed) = access(&mut state);
             if changed {
                 let levels = state.signaling();
-                for (core, output) in self.outputs.iter().enumerate() {
-                    let level = levels & 1 << core != 0;
-                    if !output.swap(level, Ordering::SeqCst) && level {
+                let fiqs = state.fiq_signaling();
+                for core in 0..self.outputs.len() {
+                    let irq = levels & 1 << core != 0;
+                    let fiq = fiqs & 1 << core != 0;
+                    let irq_rose = !self.outputs[core].swap(irq, Ordering::SeqCst) && irq;
+                    let fiq_rose = !self.fiq_outputs[core].swap(fiq, Ordering::SeqCst) && fiq;
+                    if irq_rose || fiq_rose {
                         raised |= 1 << core;
                     }
                 }
@@ -1191,24 +1391,40 @@ impl Gic {
         self.update(State::reset);
     }
 
-    /// A Secure 32-bit read by `core` of the distributor register at
-    /// `offset`, of the registers [`Self::secure_distributor_write`]
-    /// writes. `None`: a register whose Secure read is not modelled.
-    pub fn secure_distributor_read(&self, core: usize, offset: u64) -> Option<u32> {
+    /// A Secure read by `core` of the distributor register at `offset`, of
+    /// the registers [`Self::secure_distributor_write`] writes: words, and
+    /// single bytes of the priority and target registers. `None`: a
+    /// register or width whose Secure read is not modelled.
+    pub fn secure_distributor_read(&self, core: usize, offset: u64, size: u8) -> Option<u32> {
         let offset = usize::try_from(offset).ok()?;
         self.state
             .lock()
             .unwrap()
-            .secure_distributor_read(core, offset)
+            .secure_distributor_read(core, offset, usize::from(size))
     }
 
-    /// A Secure 32-bit write by `core` to the distributor register at
-    /// `offset`: the secure monitor's, which reaches what Non-secure
-    /// accesses cannot (Group 0, the group registers). `None`: a register
-    /// whose Secure write is not modelled.
-    pub fn secure_distributor_write(&self, core: usize, offset: u64, value: u32) -> Option<()> {
+    /// A Secure write by `core` to the distributor register at `offset`:
+    /// the secure monitor's, which reaches what Non-secure accesses cannot
+    /// (Group 0, the group registers). Words, and single bytes of the
+    /// priority and target registers. `None`: a register or width whose
+    /// Secure write is not modelled.
+    pub fn secure_distributor_write(
+        &self,
+        core: usize,
+        offset: u64,
+        size: u8,
+        value: u32,
+    ) -> Option<()> {
         let offset = usize::try_from(offset).ok()?;
-        self.update(|state| state.secure_distributor_write(core, offset, value))
+        self.update(|state| state.secure_distributor_write(core, offset, usize::from(size), value))
+    }
+
+    /// A Secure 32-bit read of `core`'s CPU interface register at
+    /// `offset`: `GICC_IAR` acknowledges the signaled Group 0 interrupt;
+    /// see [`State::secure_cpu_interface_read`].
+    pub fn secure_cpu_interface_read(&self, core: usize, offset: u64) -> Option<u32> {
+        let offset = usize::try_from(offset).ok()?;
+        self.update(|state| state.secure_cpu_interface_read(core, offset))
     }
 
     /// A Secure 32-bit write to `core`'s CPU interface register at
@@ -1234,6 +1450,12 @@ impl Gic {
     /// Current level of the IRQ signal to `core`'s processor.
     pub fn irq_asserted(&self, core: usize) -> bool {
         self.outputs[core].load(Ordering::SeqCst)
+    }
+
+    /// Current level of the FIQ signal to `core`'s processor: a Group 0
+    /// interrupt for the secure monitor ([`State::fiq_signaled`]).
+    pub fn fiq_asserted(&self, core: usize) -> bool {
+        self.fiq_outputs[core].load(Ordering::SeqCst)
     }
 }
 
@@ -1269,7 +1491,76 @@ impl Snapshot for Gic {
         for (output, level) in self.outputs.iter().zip(outputs) {
             output.store(level, Ordering::SeqCst);
         }
+        // The FIQ outputs follow from the state, which a core in the
+        // secure monitor's code samples as it returns to the kernel.
+        let fiqs = state.fiq_signaling();
+        for (core, output) in self.fiq_outputs.iter().enumerate() {
+            output.store(fiqs & 1 << core != 0, Ordering::SeqCst);
+        }
         Ok(())
+    }
+}
+
+/// Where the distributor (`GICD_*`) and the CPU interface (`GICC_*`,
+/// `GICC_DIR` in its second page) are mapped.
+pub const DISTRIBUTOR_BASE: u64 = 0x5004_1000;
+pub const DISTRIBUTOR_SIZE: u64 = 0x1000;
+pub const CPU_INTERFACE_BASE: u64 = 0x5004_2000;
+pub const CPU_INTERFACE_SIZE: u64 = 0x2000;
+
+/// The distributor on the bus: the kernel's accesses take the Non-secure
+/// view, the secure monitor's ([`crate::bus::SECURE`]) the Secure one.
+pub struct Distributor(pub std::sync::Arc<Gic>);
+
+impl MmioDevice for Distributor {
+    fn read(&self, master: usize, offset: u64, size: u8) -> Option<u64> {
+        let value = match crate::bus::master(master) {
+            (core, true) => self.0.secure_distributor_read(core, offset, size)?,
+            (core, false) => self.0.distributor_read(core, offset, size)?,
+        };
+        Some(u64::from(value))
+    }
+
+    fn write(&self, master: usize, offset: u64, size: u8, value: u64) -> Option<()> {
+        let value = u32::try_from(value).ok()?;
+        match crate::bus::master(master) {
+            (core, true) => self.0.secure_distributor_write(core, offset, size, value),
+            (core, false) => self.0.distributor_write(core, offset, size, value),
+        }
+    }
+
+    /// Saved once for the machine, as `gic`.
+    fn snapshot(&self) -> Option<&dyn Snapshot> {
+        Some(&NoState)
+    }
+}
+
+/// The CPU interface of the accessing core on the bus; Secure and
+/// Non-secure as [`Distributor`].
+pub struct CpuInterface(pub std::sync::Arc<Gic>);
+
+impl MmioDevice for CpuInterface {
+    fn read(&self, master: usize, offset: u64, size: u8) -> Option<u64> {
+        match crate::bus::master(master) {
+            (core, true) if size == 4 => self.0.secure_cpu_interface_read(core, offset),
+            (_, true) => None,
+            (core, false) => self.0.cpu_interface_read(core, offset, size),
+        }
+        .map(u64::from)
+    }
+
+    fn write(&self, master: usize, offset: u64, size: u8, value: u64) -> Option<()> {
+        let value = u32::try_from(value).ok()?;
+        match crate::bus::master(master) {
+            (core, true) if size == 4 => self.0.secure_cpu_interface_write(core, offset, value),
+            (_, true) => None,
+            (core, false) => self.0.cpu_interface_write(core, offset, size, value),
+        }
+    }
+
+    /// Saved once for the machine, as `gic`.
+    fn snapshot(&self) -> Option<&dyn Snapshot> {
+        Some(&NoState)
     }
 }
 
@@ -2069,13 +2360,15 @@ mod tests {
         let secure = |offset: u64, value: u32| {
             bench
                 .gic
-                .secure_distributor_write(0, offset, value)
+                .secure_distributor_write(0, offset, 4, value)
                 .unwrap();
         };
         secure(GICD_IGROUPR + 4, ALL);
         secure(GICD_IPRIORITYR + 40, 0x8080_8080);
         assert_eq!(
-            bench.gic.secure_distributor_read(0, GICD_IPRIORITYR + 40),
+            bench
+                .gic
+                .secure_distributor_read(0, GICD_IPRIORITYR + 40, 4),
             Some(0x8080_8080)
         );
         // Secure 0x80 is Non-secure 0x00.
@@ -2084,7 +2377,7 @@ mod tests {
         // enables Group 0 only.
         secure(GICD_CTLR, 1);
         assert_eq!(bench.d_read(0, GICD_CTLR), 0);
-        assert_eq!(bench.gic.secure_distributor_read(0, GICD_CTLR), Some(1));
+        assert_eq!(bench.gic.secure_distributor_read(0, GICD_CTLR, 4), Some(1));
         bench.d_write(0, GICD_CTLR, 1);
         bench.route_spi(40, 0x10, 0b1);
         assert!(bench.gic.irq_asserted(0));

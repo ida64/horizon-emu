@@ -80,9 +80,11 @@ card) stops the machine instead. power-on starts the
 console the way it powers on instead, from its boot ROM: the ROM boots
 package1 from the BCT in --emmc-boot0 and --emmc-boot1 (see format-emmc
 --boot0), the boot processor (BPMP) runs package1's bootloader instruction
-by instruction, and once it starts the CPU the secure monitor's cold boot
-takes the kernel from package2 in the --emmc user area; breakpoints and
-symbols apply once that kernel is in place. The ROM is high-level
+by instruction, and once it starts the CPU, Nintendo's secure monitor
+from package1 runs on an EL3 interpreter for every core (the kernel's
+secure monitor calls included) and takes the kernel from package2 in the
+--emmc user area; breakpoints and symbols apply once that kernel is in
+place. The ROM is high-level
 emulated unless --bootrom gives a dump of it (NVIDIA's code, not part of
 this program), which the BPMP then runs itself: the ROM patches itself
 from the fuses, reads the BCT and package1 from the eMMC and checks their
@@ -890,14 +892,15 @@ fn install_nsp(path: &str, flags: &[String]) -> Result<(), String> {
         })
         .map_err(|error| failed(&error))?;
         let mut shown = 0;
-        let installed = nand::nsp::install(&image, &keys, &nsp, &contents, now, |stage, done, total| {
-            let percent = done * 100 / total.max(1);
-            if stage == nand::nsp::Stage::Copying && percent >= shown + 10 {
-                shown = percent;
-                println!("copying: {percent}%");
-            }
-        })
-        .map_err(|error| failed(&error))?;
+        let installed =
+            nand::nsp::install(&image, &keys, &nsp, &contents, now, |stage, done, total| {
+                let percent = done * 100 / total.max(1);
+                if stage == nand::nsp::Stage::Copying && percent >= shown + 10 {
+                    shown = percent;
+                    println!("copying: {percent}%");
+                }
+            })
+            .map_err(|error| failed(&error))?;
         for key in &installed.titles {
             println!(
                 "installed {:016x} version {} (type {:#x})",
@@ -2015,16 +2018,13 @@ fn report_run(
             println!("gpu: {channel}");
         }
     }
-    let carveouts = machine.secure_monitor().carveouts();
-    for (index, carveout) in carveouts
-        .iter()
+    for (index, (base, size)) in machine
+        .kernel_carveouts()
+        .into_iter()
         .enumerate()
-        .filter(|(_, carveout)| carveout.size != 0)
+        .filter(|&(_, (_, size))| size != 0)
     {
-        println!(
-            "carveout {index}: {:#x} + {:#x}",
-            carveout.address, carveout.size
-        );
+        println!("carveout {index}: {base:#x} + {size:#x}");
     }
 }
 
@@ -2379,22 +2379,25 @@ fn write_event(out: &mut impl Write, event: TraceEvent, tracing: &Tracing) -> io
         } => {
             if tracing.verbose {
                 match effect {
-                    SmcEffect::StartCore { core: started, .. } => {
+                    Some(SmcEffect::StartCore { core: started, .. }) => {
                         writeln!(out, "core {started} started by core {core}")?;
                     }
-                    SmcEffect::PowerOff => writeln!(out, "core {core} switched off")?,
-                    SmcEffect::Sleep { .. } => writeln!(out, "console asleep")?,
+                    Some(SmcEffect::PowerOff) => writeln!(out, "core {core} switched off")?,
+                    Some(SmcEffect::Sleep { .. }) => writeln!(out, "console asleep")?,
                     _ => {}
                 }
             }
             if !tracing.smc {
                 return Ok(());
             }
+            // The monitor's own code leaves no effect to show, only results.
+            let effect = effect.map(|effect| format!("{effect:x?} "));
             writeln!(
                 out,
-                "core {core}: smc #{immediate} {} {:x?} -> {effect:x?} {:x?}",
+                "core {core}: smc #{immediate} {} {:x?} -> {}{:x?}",
                 secmon::function_name(immediate, arguments[0] as u32),
                 arguments,
+                effect.unwrap_or_default(),
                 results
             )
         }

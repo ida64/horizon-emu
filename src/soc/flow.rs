@@ -7,19 +7,24 @@
 //! the CPU cluster (the public reimplementation hekate's `bpmp_usleep`,
 //! `bpmp_msleep` and `bpmp_halt`, `bdk/soc/bpmp.c`). The machine's BPMP
 //! thread asks [`FlowController::cop_status`] after every instruction that
-//! may have halted it and waits accordingly.
+//! may have halted it and waits accordingly. And what the secure monitor
+//! does with it to power a CPU-cluster core off: power-gating on that
+//! core's `WFI`, [`FlowController::cpu_wfi`] (Atmosphère `flow_api.cpp`,
+//! `SetCpuCsr` and `SetHaltCpuEvents`, reference only).
 //!
 //! Register offsets and fields are as in hekate `bdk/soc/t210.h` (`Flow
-//! controller registers`) and Linux `include/soc/tegra/flowctrl.h`:
+//! controller registers`), Linux `include/soc/tegra/flowctrl.h` and
+//! Atmosphère's `tegra_flow_ctlr.hpp`:
 //!
 //! | offset | register | here |
 //! |---|---|---|
-//! | `0x000`, `0x014`, `0x01c`, `0x024` | `HALT_CPU0..3_EVENTS` | storage; only mode 0 (no halt) accepted |
+//! | `0x000`, `0x014`, `0x01c`, `0x024` | `HALT_CPU0..3_EVENTS` | modes none and `WAITEVENT`, events the interrupts: see [`FlowController::cpu_wfi`] |
 //! | `0x004` | `HALT_COP_EVENTS` | halts the BPMP, see below |
-//! | `0x008`, `0x018`, `0x020`, `0x028` | `CPU0..3_CSR` | storage; power-gating sequencing (`ENABLE`, bit 0) refused |
-//! | `0x00c` | `COP_CSR` | storage, same rule |
+//! | `0x008`, `0x018`, `0x020`, `0x028` | `CPU0..3_CSR` | bit 0 `ENABLE`, 11:8 `WAIT_WFI_BITMAP`, 13:12 `ENABLE_EXT`: see [`FlowController::cpu_wfi`]; 14 and 15 flags, write one to clear, never set here |
+//! | `0x00c` | `COP_CSR` | storage; power-gating the BPMP (`ENABLE`) refused |
 //! | `0x040` | `RAM_REPAIR` | a request (bit 0) completes at once: status (bit 1) set |
 //! | `0x098` | `BPMP_CLUSTER_CONTROL` | storage (bit 0 `ACTIVE_SLOW`: which CPU cluster is active) |
+//! | see [`STORED`] | | storage |
 //!
 //! Anything else is refused.
 //!
@@ -57,7 +62,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{Notes, regs::word};
+use super::{Notes, pmc, regs::word};
 use crate::{
     bus::MmioDevice,
     clock::GuestClock,
@@ -83,7 +88,7 @@ const RAM_REPAIR_AT_RESET: u32 = 1 << 2;
 /// (`nxbl_hwcheck.csv`, text `0x40002A7C`; the unchecked bits clear,
 /// \[assumption\]): `CLUSTER_CONTROL` (`0x2c`), `CPU_PWR_CSR` (`0x38`),
 /// and unnamed ones. Read only: writes to them are refused.
-const READ_ONLY: [(u64, u32); 22] = [
+const READ_ONLY: [(u64, u32); 13] = [
     (0x010, 0),
     (0x02C, 0x0400_4000),
     (0x030, 0),
@@ -93,18 +98,28 @@ const READ_ONLY: [(u64, u32); 22] = [
     (0x044, 0),
     (0x048, 0),
     (0x04C, 0),
-    (0x050, 0),
     (0x054, 0xFFFF_0000),
     (0x05C, 0),
+    (0x068, 0),
+    (0x090, 0),
+];
+
+/// Registers that store what is written and do nothing here, with their
+/// values after reset (those of the hardware-state check, as above), as
+/// the secure monitor writes them (Atmosphère `tegra_flow_ctlr.hpp` names
+/// them): `FLOW_DBG_QUAL` (`0x50`; bit 28 lets FIQs reach the CPU
+/// cluster), `CC4_HVC_CONTROL`, `CC4_RETENTION_CONTROL`, `CC4_CORE0..3_CTRL`
+/// (`0x6c` to `0x78`; power states nothing here enters), `CC4_HVC_RETRY`
+/// and `L2FLUSH_CONTROL` (`0x94`).
+const STORED: [(u64, u32); 9] = [
+    (0x050, 0),
     (0x060, 0),
     (0x064, 0),
-    (0x068, 0),
     (0x06C, 0),
     (0x070, 0),
     (0x074, 0),
     (0x078, 0),
     (0x08C, 0),
-    (0x090, 0),
     (0x094, 1),
 ];
 
@@ -133,6 +148,8 @@ const EVENTS: u32 = EVENT_JTAG
     | EVENT_COUNT;
 
 const CSR_ENABLE: u32 = 1 << 0;
+const CSR_WAIT_WFI_SHIFT: u32 = 8;
+const CSR_ENABLE_EXT_SHIFT: u32 = 12;
 /// `CSR_EVENT_FLAG` and `CSR_INTR_FLAG`: write one to clear.
 const CSR_FLAGS: u32 = 1 << 14 | 1 << 15;
 
@@ -174,6 +191,8 @@ struct State {
     cop_csr: u32,
     ram_repair: u32,
     bpmp_cluster_control: u32,
+    /// [`STORED`]'s registers, in its order.
+    stored: [u32; STORED.len()],
 }
 
 impl State {
@@ -185,6 +204,15 @@ impl State {
         cop_csr: 0,
         ram_repair: RAM_REPAIR_AT_RESET,
         bpmp_cluster_control: 0,
+        stored: {
+            let mut values = [0; STORED.len()];
+            let mut index = 0;
+            while index < STORED.len() {
+                values[index] = STORED[index].1;
+                index += 1;
+            }
+            values
+        },
     };
 }
 
@@ -316,6 +344,48 @@ impl FlowController {
         self.notes.add(format!("flow controller: {note}"));
         None
     }
+
+    /// Core `core` executes a `WFI`: the power partitions the flow
+    /// controller turns off, if its `CPUn_CSR` has power-gating enabled
+    /// (`ENABLE`) for this core's `WFI` (`WAIT_WFI_BITMAP`) and its
+    /// `HALT_CPUn_EVENTS` is in `WAITEVENT` mode, which is how the secure
+    /// monitor powers a core off; `None` if the `WFI` only waits.
+    /// `ENABLE_EXT` says how much goes: the core's own partition
+    /// ([`pmc::CPU_PARTITIONS`]), with the cluster's non-CPU part (C0NC),
+    /// and with the CPU rail (CRAIL) as well.
+    pub fn cpu_wfi(&self, core: usize) -> Option<u32> {
+        let state = self.state.lock().unwrap();
+        let csr = state.cpu_csr[core];
+        let gated = csr & CSR_ENABLE != 0
+            && csr >> CSR_WAIT_WFI_SHIFT & 1 << core != 0
+            && state.halt_cpu[core] >> MODE_SHIFT == MODE_WAITEVENT;
+        if !gated {
+            return None;
+        }
+        let cpu = 1 << pmc::CPU_PARTITIONS[core];
+        Some(match csr >> CSR_ENABLE_EXT_SHIFT & 3 {
+            0 => cpu,
+            1 => cpu | 1 << pmc::PARTITION_C0NC,
+            // 3, power-gating emulation, does not power anything off.
+            2 => cpu | 1 << pmc::PARTITION_C0NC | 1 << pmc::PARTITION_CRAIL,
+            _ => return None,
+        })
+    }
+}
+
+/// Why a write of `value` to `HALT_CPUn_EVENTS` is refused: modes other
+/// than none and `WAITEVENT`, and events other than interrupts (a CPU
+/// core's halt is how the monitor powers it off, [`FlowController::cpu_wfi`]).
+fn cpu_halt(value: u32) -> Result<(), String> {
+    let mode = value >> MODE_SHIFT;
+    let interrupts = EVENT_LIC_IRQ | EVENT_LIC_FIQ | EVENT_GIC_IRQ | EVENT_GIC_FIQ;
+    if mode != MODE_NONE && mode != MODE_WAITEVENT {
+        return Err(format!("mode {mode} not modelled"));
+    }
+    if value & !(7 << MODE_SHIFT) & !interrupts != 0 {
+        return Err("events other than interrupts not modelled".into());
+    }
+    Ok(())
 }
 
 impl MmioDevice for FlowController {
@@ -332,6 +402,8 @@ impl MmioDevice for FlowController {
                     state.halt_cpu[cpu]
                 } else if let Some(cpu) = CPU_CSR.iter().position(|&r| r == offset) {
                     state.cpu_csr[cpu]
+                } else if let Some(index) = STORED.iter().position(|&(r, _)| r == offset) {
+                    state.stored[index]
                 } else {
                     READ_ONLY
                         .iter()
@@ -345,14 +417,6 @@ impl MmioDevice for FlowController {
     fn write(&self, _core: usize, offset: u64, size: u8, value: u64) -> Option<()> {
         let offset = word(offset, size)?;
         let value = value as u32;
-        let csr = |old: u32, register: &str| {
-            if value & CSR_ENABLE != 0 {
-                return Err(format!(
-                    "{register} {value:#010x}: power-gating sequencing not modelled"
-                ));
-            }
-            Ok(value & !CSR_FLAGS | old & CSR_FLAGS & !value)
-        };
         match offset {
             HALT_COP_EVENTS => match self.cop_halt(value) {
                 Ok(halt) => {
@@ -364,14 +428,13 @@ impl MmioDevice for FlowController {
                 Err(note) => return self.refuse(note),
             },
             COP_CSR => {
-                let mut state = self.state.lock().unwrap();
-                match csr(state.cop_csr, "COP_CSR") {
-                    Ok(new) => state.cop_csr = new,
-                    Err(note) => {
-                        drop(state);
-                        return self.refuse(note);
-                    }
+                if value & CSR_ENABLE != 0 {
+                    return self.refuse(format!(
+                        "COP_CSR {value:#010x}: power-gating the BPMP not modelled"
+                    ));
                 }
+                let mut state = self.state.lock().unwrap();
+                state.cop_csr = value & !CSR_FLAGS | state.cop_csr & CSR_FLAGS & !value;
             }
             RAM_REPAIR => {
                 if value & !RAM_REPAIR_REQ != 0 {
@@ -387,22 +450,19 @@ impl MmioDevice for FlowController {
             BPMP_CLUSTER_CONTROL => self.state.lock().unwrap().bpmp_cluster_control = value,
             _ => {
                 if let Some(cpu) = HALT_CPU_EVENTS.iter().position(|&r| r == offset) {
-                    if value >> MODE_SHIFT != MODE_NONE {
-                        return self.refuse(format!(
-                            "HALT_CPU{cpu}_EVENTS {value:#010x}: halting a CPU core not modelled"
-                        ));
+                    if let Err(note) = cpu_halt(value) {
+                        return self.refuse(format!("HALT_CPU{cpu}_EVENTS {value:#010x}: {note}"));
                     }
                     self.state.lock().unwrap().halt_cpu[cpu] = value;
-                } else {
-                    let cpu = CPU_CSR.iter().position(|&r| r == offset)?;
+                } else if let Some(cpu) = CPU_CSR.iter().position(|&r| r == offset) {
                     let mut state = self.state.lock().unwrap();
-                    match csr(state.cpu_csr[cpu], "CPU_CSR") {
-                        Ok(new) => state.cpu_csr[cpu] = new,
-                        Err(note) => {
-                            drop(state);
-                            return self.refuse(format!("CPU{cpu}: {note}"));
-                        }
-                    }
+                    let old = state.cpu_csr[cpu];
+                    state.cpu_csr[cpu] = value & !CSR_FLAGS | old & CSR_FLAGS & !value;
+                } else {
+                    let index = STORED
+                        .iter()
+                        .position(|&(register, _)| register == offset)?;
+                    self.state.lock().unwrap().stored[index] = value;
                 }
             }
         }
@@ -507,8 +567,12 @@ mod tests {
         }
         assert_eq!(flow.read(0, HALT_COP_EVENTS, 4), Some(0));
         assert_eq!(flow.cop_status(false, false), CopStatus::Running);
-        assert_eq!(flow.write(0, HALT_CPU_EVENTS[0], 4, 2 << 29), None);
-        assert_eq!(flow.write(0, CPU_CSR[1], 4, 1), None);
+        assert_eq!(flow.write(0, HALT_CPU_EVENTS[0], 4, 4 << 29), None);
+        assert_eq!(
+            flow.write(0, HALT_CPU_EVENTS[0], 4, (2 << 29 | EVENT_USEC).into()),
+            None
+        );
+        assert_eq!(flow.write(0, COP_CSR, 4, 1), None);
         assert_eq!(flow.read(0, 0x30, 4), Some(0));
         assert_eq!(flow.read(0, 0x2C, 4), Some(0x0400_4000));
         assert_eq!(flow.write(0, 0x2C, 4, 0), None, "read only");
@@ -530,6 +594,31 @@ mod tests {
         // CSR flags are write-one-to-clear; other bits store.
         flow.write(0, CPU_CSR[0], 4, 1 << 12).unwrap();
         assert_eq!(flow.read(0, CPU_CSR[0], 4), Some(1 << 12));
+    }
+
+    /// The secure monitor's `CPU_OFF` on core 2 (Atmosphère `SetCpuCsr`
+    /// with `POWERGATE_CPU_ONLY`, `SetHaltCpuEvents(false)`): its `WFI`
+    /// takes its partition; the other cores' `WFI`s only wait.
+    #[test]
+    fn a_core_set_up_for_power_gating_goes_off_at_its_wfi() {
+        let (flow, _clock) = flow();
+        assert_eq!(flow.cpu_wfi(2), None);
+        flow.write(
+            2,
+            CPU_CSR[2],
+            4,
+            u64::from(CSR_FLAGS | 1 << (8 + 2) | CSR_ENABLE),
+        )
+        .unwrap();
+        assert_eq!(flow.cpu_wfi(2), None, "halt events not in WAITEVENT");
+        flow.write(2, HALT_CPU_EVENTS[2], 4, 2 << 29).unwrap();
+        assert_eq!(flow.cpu_wfi(2), Some(1 << 10));
+        assert_eq!(flow.cpu_wfi(1), None);
+        // Core 0's CPU_SUSPEND: the CPU rail goes too.
+        flow.write(0, CPU_CSR[0], 4, u64::from(2 << 12 | 1 << 8 | CSR_ENABLE))
+            .unwrap();
+        flow.write(0, HALT_CPU_EVENTS[0], 4, 2 << 29).unwrap();
+        assert_eq!(flow.cpu_wfi(0), Some(1 << 14 | 1 << 15 | 1));
     }
 
     #[test]

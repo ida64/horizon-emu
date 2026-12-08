@@ -2,13 +2,33 @@
 
 use std::{ops::Range, sync::Arc};
 
-use crate::snapshot::{Snapshot, SnapshotError};
+use crate::{
+    boot::CORE_COUNT,
+    snapshot::{Snapshot, SnapshotError},
+};
+
+/// Set in the master index of a CPU-cluster core's Secure accesses (the
+/// secure monitor's, [`crate::el3`]); its Non-secure accesses (the
+/// kernel's) carry the core's index alone. The BPMP's index,
+/// [`crate::machine::BPMP_CORE`], is Secure without it.
+pub const SECURE: usize = 1 << 8;
+
+/// The core index a master index stands for, and whether the access is
+/// Secure.
+pub fn master(index: usize) -> (usize, bool) {
+    let core = index & !SECURE;
+    (core, index & SECURE != 0 || core >= CORE_COUNT)
+}
 
 /// A memory-mapped device. Accesses arrive from the core threads, so devices
 /// synchronize internally.
 ///
 /// Both methods return `None` for a register or access width the device does
 /// not model; the machine then stops rather than inventing a value.
+///
+/// `core` is the master index of the access: a CPU-cluster core's index
+/// (with [`SECURE`] set for the secure monitor's accesses) or the BPMP's;
+/// [`master`] decodes it.
 pub trait MmioDevice: Send + Sync {
     /// Reads `size` bytes (1, 2, 4 or 8) at `offset` from the device's base.
     fn read(&self, core: usize, offset: u64, size: u8) -> Option<u64>;

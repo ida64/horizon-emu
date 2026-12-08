@@ -25,12 +25,12 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{CORE_COUNT, Machine, ParkedCore};
+use super::{CORE_COUNT, Machine, Monitor, ParkedCore};
 use crate::snapshot::{Snapshot, SnapshotError, decode, encode};
 
 /// Bumped whenever [`SavedMachine`] or any part's saved form changes in a
 /// way an older snapshot would not decode into.
-const FORMAT_VERSION: u32 = 9;
+const FORMAT_VERSION: u32 = 10;
 
 /// Granule of the sparse RAM file.
 const RAM_BLOCK: usize = 64 * 1024;
@@ -153,10 +153,14 @@ impl Machine {
 
     /// Every part with state of its own, by a name unique in the machine.
     fn parts(&self) -> Result<Vec<(String, &dyn Snapshot)>, SnapshotError> {
+        let monitor: &dyn Snapshot = match &self.monitor {
+            Monitor::Emulated(secmon) => secmon,
+            Monitor::Firmware { cores, .. } => cores,
+        };
         let mut parts: Vec<(String, &dyn Snapshot)> = vec![
             ("gic".into(), &*self.gic),
             ("timers".into(), &self.timers),
-            ("secure monitor".into(), &self.secmon),
+            ("secure monitor".into(), monitor),
         ];
         for (core, pmu) in self.pmus.iter().enumerate() {
             parts.push((format!("pmu{core}"), pmu));
