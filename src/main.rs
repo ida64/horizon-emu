@@ -92,9 +92,10 @@ signature with the security engine, and after a sleep restores the
 engine's saved state and starts the warmboot firmware. The console's fuses
 are this emulator's, not a dump's: the key file's secure_boot_key and the
 retail unit's published settings and ROM patches. power-on needs --keys
-with the console's secure_boot_key, and takes the options of boot except
-those that patch the kernel (--homebrew-keys, --homebrew: the real package2
-runs as it is). format-emmc creates
+with the console's secure_boot_key, and for package1's TSEC firmware its
+tsec_key and TSEC secrets tsec_secret_00, _01, _06 and _26; it takes the
+options of boot except those that patch the kernel (--homebrew-keys,
+--homebrew: the real package2 runs as it is). format-emmc creates
 an eMMC user area image for --emmc (a sparse file): the 32 GB module's
 partition table; with --keys also the empty, encrypted file systems of a
 console's partitions and the calibration data of this emulator's own
