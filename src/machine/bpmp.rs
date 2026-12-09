@@ -139,17 +139,16 @@ use crate::{
     bus::{Access, Bus},
     clock::GuestClock,
     image::KernelImage,
-    keys::{Key, KeySet},
+    keys::KeySet,
     memory::GuestRam,
     snapshot::{Snapshot, SnapshotError, decode, encode},
     soc::{
-        BootBlocks, BootSignals, Notes, Soc, car,
+        BootBlocks, Notes, Soc, car,
         flow::CopStatus,
         iram::{self, Iram, Refusal},
         irom::{self, RomImage},
         mc, pmc, sb,
-        se::Se,
-        tsec::TsecSoc,
+        tsec::{AhbFault, TsecSoc},
         tzram,
     },
 };
@@ -456,8 +455,7 @@ impl Bpmp {
         let Running { core, assist, .. } = &mut *running;
         let signals = &env.blocks.signals;
         if signals.cop_restarted.swap(false, Ordering::AcqRel) {
-            let requested = signals.restart_at.lock().unwrap().take();
-            match requested.or_else(|| env.blocks.evp.cop_vector(0)) {
+            match env.blocks.evp.cop_vector(0) {
                 Some(entry) => core.reset(entry),
                 None => {
                     return Slice::Fault(
@@ -574,7 +572,6 @@ fn power_down(running: &mut Running, env: &Env<'_>) -> Result<(), String> {
     let signals = &blocks.signals;
     signals.cop_restarted.store(false, Ordering::Release);
     signals.cpus_released.store(0, Ordering::Release);
-    *signals.restart_at.lock().unwrap() = None;
     blocks.flow.reset();
     blocks.evp.reset();
     blocks.ictlr.reset();
@@ -1008,93 +1005,93 @@ impl Snapshot for Bpmp {
 }
 
 /// What the TSEC model reaches of the machine ([`TsecSoc`]): the AHB side
-/// of the memory controller's IRAM aperture (IRAM and devices), the
-/// security engine's keyslots, and the BPMP's restart.
+/// of the memory controller's IRAM aperture (IRAM and devices), which is
+/// also what its BAR0 reaches here.
 ///
-/// Devices are reached as [`BPMP_CORE`] reaches them: the TSEC is a secure
-/// master, like the BPMP, and the device models tell masters apart only by
-/// secure or not (\[assumption\]). The bus is held weakly: the TSEC is one
-/// of its devices.
+/// Devices are reached as the non-secure master [`crate::bus::TSEC`]. The
+/// bus is held weakly: the TSEC is one of its devices.
 pub struct TsecPort {
     iram: Arc<Iram>,
     bus: Weak<Bus>,
-    se: Arc<Se>,
-    signals: Arc<BootSignals>,
 }
 
 impl TsecPort {
     /// Connects the TSEC of `soc`, a SoC powered on, to the machine around
-    /// it on `bus`; `keys` supplies what the TSEC firmware's hardware
-    /// secrets would derive. `None` if the SoC was not powered on.
+    /// it on `bus`; `keys` holds the TSEC's hardware secrets. `None` if the
+    /// SoC was not powered on.
     pub fn connect(soc: &Soc, bus: &Arc<Bus>, keys: &KeySet) -> Option<()> {
         let boot = soc.boot.as_ref()?;
         let port = Arc::new(Self {
             iram: Arc::clone(&boot.iram),
             bus: Arc::downgrade(bus),
-            se: Arc::clone(&soc.se),
-            signals: Arc::clone(&boot.signals),
         });
         soc.tsec.connect(port, keys);
         Some(())
     }
 
     /// Word-sized device accesses for `len` bytes at `address`.
-    fn words(address: u32, len: usize) -> Option<impl Iterator<Item = u32>> {
+    fn words(address: u32, len: usize) -> Result<impl Iterator<Item = u32>, AhbFault> {
         (address.is_multiple_of(4) && len.is_multiple_of(4))
             .then(|| (0..len as u32).step_by(4).map(move |at| address + at))
+            .ok_or_else(|| AhbFault::Refused(format!("{len:#x} bytes at {address:#x}")))
+    }
+
+    fn bus(&self) -> Result<Arc<Bus>, AhbFault> {
+        self.bus
+            .upgrade()
+            .ok_or_else(|| AhbFault::Refused("the bus is gone".into()))
+    }
+
+    fn device<T>(access: Access<T>, address: u32) -> Result<T, AhbFault> {
+        match access {
+            Access::Done(value) => Ok(value),
+            Access::Unmapped => Err(AhbFault::NoDevice),
+            Access::Unimplemented(name) => Err(AhbFault::Refused(format!(
+                "{name} does not model its register at {address:#x}"
+            ))),
+        }
     }
 }
 
 impl TsecSoc for TsecPort {
-    fn ahb_read(&self, address: u32, buffer: &mut [u8]) -> Option<()> {
-        let end = address.checked_add(u32::try_from(buffer.len()).ok()?)?;
+    fn ahb_read(&self, address: u32, buffer: &mut [u8]) -> Result<(), AhbFault> {
+        let end = address
+            .checked_add(u32::try_from(buffer.len()).unwrap_or(u32::MAX))
+            .ok_or(AhbFault::NoDevice)?;
         if IRAM.contains(&address) && end <= IRAM.end {
-            return self.iram.copy_out(address - IRAM.start, buffer);
+            return self
+                .iram
+                .copy_out(address - IRAM.start, buffer)
+                .ok_or_else(|| AhbFault::Refused(format!("IRAM at {address:#x} unestablished")));
         }
-        let bus = self.bus.upgrade()?;
+        let bus = self.bus()?;
         for (word, chunk) in Self::words(address, buffer.len())?.zip(buffer.as_chunks_mut::<4>().0)
         {
-            match bus.read(BPMP_CORE, u64::from(word), 4) {
-                Access::Done(value) => chunk.copy_from_slice(&(value as u32).to_le_bytes()),
-                _ => return None,
-            }
+            let value = Self::device(bus.read(crate::bus::TSEC, u64::from(word), 4), word)?;
+            chunk.copy_from_slice(&(value as u32).to_le_bytes());
         }
-        Some(())
+        Ok(())
     }
 
-    fn ahb_write(&self, address: u32, data: &[u8]) -> Option<()> {
-        let end = address.checked_add(u32::try_from(data.len()).ok()?)?;
+    fn ahb_write(&self, address: u32, data: &[u8]) -> Result<(), AhbFault> {
+        let end = address
+            .checked_add(u32::try_from(data.len()).unwrap_or(u32::MAX))
+            .ok_or(AhbFault::NoDevice)?;
         if IRAM.contains(&address) && end <= IRAM.end {
-            return self.iram.load(address - IRAM.start, data);
+            return self
+                .iram
+                .load(address - IRAM.start, data)
+                .ok_or_else(|| AhbFault::Refused(format!("IRAM write at {address:#x}")));
         }
-        let bus = self.bus.upgrade()?;
+        let bus = self.bus()?;
         for (word, chunk) in Self::words(address, data.len())?.zip(data.as_chunks::<4>().0) {
             let value = u32::from_le_bytes(*chunk);
-            match bus.write(BPMP_CORE, u64::from(word), 4, u64::from(value)) {
-                Access::Done(()) => {}
-                _ => return None,
-            }
+            Self::device(
+                bus.write(crate::bus::TSEC, u64::from(word), 4, u64::from(value)),
+                word,
+            )?;
         }
-        Some(())
-    }
-
-    /// A secure-only slot is loaded with [`crate::soc::se::LOCK_PER_KEY`],
-    /// which clears its bit of `SE_CRYPTO_SECURITY_PERKEY`; the slot keeps
-    /// every access permission either way (what the TSEC model leaves, see
-    /// [`crate::soc::tsec`]).
-    fn load_se_keyslot(&self, slot: usize, key: &Key, secure_only: bool) -> Option<()> {
-        let flags = if secure_only {
-            crate::soc::se::LOCK_PER_KEY
-        } else {
-            0
-        };
-        self.se.load_key(slot, key, flags).ok()
-    }
-
-    fn restart_bpmp(&self, entry: u32) -> Option<()> {
-        *self.signals.restart_at.lock().unwrap() = Some(entry);
-        self.signals.cop_restarted.store(true, Ordering::Release);
-        Some(())
+        Ok(())
     }
 }
 
@@ -1866,33 +1863,6 @@ mod tests {
         assert!(bpmp.quiesce().is_err());
         bpmp.core_started(0);
         assert!(bpmp.quiesce().is_ok());
-    }
-
-    /// What the NX bootloader's hardware check reads of keyslots 0x0C and
-    /// 0x0D after the TSEC has loaded them (its CSV rows for SE+0x280 and
-    /// SE+0x2B4/0x2B8).
-    #[test]
-    fn the_tsec_s_secure_only_keyslot_loses_only_its_per_key_bit() {
-        use crate::soc::mc::{DeviceMemory, Mc, SMMU_SE_ASID};
-        let mc = Arc::new(Mc::new(crate::boot::DramSize::Gb4));
-        let ram = Arc::new(GuestRam::new(0x8000_0000, 0x1000).unwrap());
-        let se = Arc::new(Se::new(
-            Box::new(DeviceMemory::new(&mc, &ram, SMMU_SE_ASID)),
-            Arc::default(),
-            0,
-        ));
-        let port = TsecPort {
-            iram: Arc::new(Iram::new()),
-            bus: Weak::new(),
-            se: Arc::clone(&se),
-            signals: Arc::default(),
-        };
-        port.load_se_keyslot(0x0D, &[1; 16], true).unwrap();
-        port.load_se_keyslot(0x0C, &[2; 16], false).unwrap();
-        let read = |offset| se.read(BPMP_CORE, offset, 4).unwrap() as u32;
-        assert_eq!(read(0x280) & 0xFFFF, 0xDFFF);
-        assert_eq!(read(0x284 + 0x0C * 4) & 0x7F, 0x7F);
-        assert_eq!(read(0x284 + 0x0D * 4) & 0x7F, 0x7F);
     }
 
     /// What the secure monitor's SC7-entry stub ends with: `DPD_ENABLE`

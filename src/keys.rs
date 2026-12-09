@@ -55,16 +55,14 @@ const TITLEKEK_SOURCE: &str = "titlekek_source";
 /// The monitor's source of the package2 key: decrypted with the master key
 /// of the generation the package2 header names, it gives `package2_key_XX`.
 const PACKAGE2_KEY_SOURCE: &str = "package2_key_source";
-/// What the TSEC firmware of package1 leaves in the security engine and
-/// decrypts package1 with, as published key sets name the values it
-/// derives from the TSEC's hardware secrets (see [`crate::soc::tsec`]):
-/// the console-unique `tsec_key`, and `tsec_root_key_XX`,
-/// `package1_key_XX` and `package1_mac_key_XX` by TSEC firmware revision
-/// and key generation (the two hex digits).
+/// What the TSEC firmware of package1 runs with and leaves in the
+/// security engine, as published key sets name them (see
+/// [`crate::soc::tsec`]): `tsec_secret_XX`, the TSEC's hardware secrets by
+/// number; the console-unique `tsec_key`; and `tsec_root_key_XX` by TSEC
+/// firmware revision (the two hex digits).
 const TSEC_KEY: &str = "tsec_key";
 const TSEC_ROOT_KEY_PREFIX: &str = "tsec_root_key_";
-const PACKAGE1_KEY_PREFIX: &str = "package1_key_";
-const PACKAGE1_MAC_KEY_PREFIX: &str = "package1_mac_key_";
+const TSEC_SECRET_PREFIX: &str = "tsec_secret_";
 
 #[derive(Debug)]
 pub enum KeyError {
@@ -115,8 +113,7 @@ pub struct KeySet {
     secure_boot_key: Option<Key>,
     /// By the two hex digits of each name.
     tsec_root_keys: BTreeMap<u8, Key>,
-    package1_keys: BTreeMap<u8, Key>,
-    package1_mac_keys: BTreeMap<u8, Key>,
+    tsec_secrets: BTreeMap<u8, Key>,
 }
 
 /// Key values stay out of logs.
@@ -157,11 +154,7 @@ impl fmt::Debug for KeySet {
             .field("tsec_key", &self.tsec_key.is_some())
             .field("secure_boot_key", &self.secure_boot_key.is_some())
             .field("tsec_root_key_generations", &self.tsec_root_keys.keys())
-            .field("package1_key_generations", &self.package1_keys.keys())
-            .field(
-                "package1_mac_key_generations",
-                &self.package1_mac_keys.keys(),
-            )
+            .field("tsec_secrets", &self.tsec_secrets.keys())
             .finish()
     }
 }
@@ -221,8 +214,7 @@ impl KeySet {
                 keys.secure_boot_key = Some(key()?);
             } else if let Some((map, generation)) = [
                 (TSEC_ROOT_KEY_PREFIX, &mut keys.tsec_root_keys),
-                (PACKAGE1_KEY_PREFIX, &mut keys.package1_keys),
-                (PACKAGE1_MAC_KEY_PREFIX, &mut keys.package1_mac_keys),
+                (TSEC_SECRET_PREFIX, &mut keys.tsec_secrets),
                 (MASTER_KEY_PREFIX, &mut keys.master_keys),
             ]
             .into_iter()
@@ -341,14 +333,10 @@ impl KeySet {
         self.tsec_root_keys.get(&revision)
     }
 
-    /// `package1_key_XX`.
-    pub fn package1_key(&self, generation: u8) -> Option<&Key> {
-        self.package1_keys.get(&generation)
-    }
-
-    /// `package1_mac_key_XX`.
-    pub fn package1_mac_key(&self, generation: u8) -> Option<&Key> {
-        self.package1_mac_keys.get(&generation)
+    /// `tsec_secret_XX`: the TSEC crypto unit's hardware secret `XX`
+    /// (`csecret`), as dumped from a console's TSEC.
+    pub fn tsec_secret(&self, index: u8) -> Option<&Key> {
+        self.tsec_secrets.get(&index)
     }
 }
 
@@ -389,14 +377,12 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_tsec_and_package1_keys_by_generation() {
+    fn keeps_the_tsec_keys_and_secrets_by_number() {
         let keys = KeySet::parse(
             "tsec_key = 00112233445566778899aabbccddeeff\n\
              tsec_root_key_02 = 102132435465768798a9bacbdcedfe0f\n\
              tsec_root_kek_02 = ffffffffffffffffffffffffffffffff\n\
-             package1_key_08 = 2233445566778899aabbccddeeff0011\n\
-             package1_mac_key_08 = 33445566778899aabbccddeeff001122\n\
-             package1_kek_02 = eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n",
+             tsec_secret_26 = 2233445566778899aabbccddeeff0011\n",
         )
         .unwrap();
         assert_eq!(keys.tsec_key().unwrap()[1], 0x11);
@@ -406,11 +392,10 @@ mod tests {
         assert!(!format!("{sbk:?}").contains("0f0e"));
         assert_eq!(keys.tsec_root_key(2).unwrap()[0], 0x10);
         assert!(keys.tsec_root_key(0).is_none());
-        assert_eq!(keys.package1_key(8).unwrap()[0], 0x22);
-        assert_eq!(keys.package1_mac_key(8).unwrap()[0], 0x33);
-        assert!(keys.package1_key(2).is_none());
+        assert_eq!(keys.tsec_secret(0x26).unwrap()[0], 0x22);
+        assert!(keys.tsec_secret(0x02).is_none());
         let debug = format!("{keys:?}");
-        for value in ["0011", "1021", "2233", "3344"] {
+        for value in ["0011", "1021", "2233"] {
             assert!(!debug.contains(value));
         }
     }

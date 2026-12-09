@@ -6,12 +6,21 @@
 //!
 //! # What is modelled
 //!
-//! * The cache registers (`0x100`..`0x3FC`) and the driver's plain
-//!   registers hold a value given at construction or written since; one
-//!   that holds none refuses to be read, so no fuse is ever invented.
-//!   Writes are kept (the cache is writable by software while
-//!   `FUSE_WRITE_ACCESS_SW` allows, which the boot chain leaves so; what a
-//!   write to a read-only register does is not public, and none is seen).
+//! * The driver's plain registers (below `0x50`) hold a value given at
+//!   construction or written since; one that holds none refuses to be
+//!   read.
+//! * Everything from `0x50` on (the cache, `0x100`..`0x3FC`, and what
+//!   lies between it and the driver) is read-only: writes are ignored.
+//!   The TSEC's SecureBoot requires it: it writes random values to random
+//!   words of `0x50..0x3FC` and goes on only if none sticks (Phase-0
+//!   `soc.md` S4, `SB@0x7c8`), which it does on retail consoles
+//!   \[inference: package1ldr writes neither `FUSE_DISABLEREGPROGRAM` nor
+//!   `FUSE_WRITE_ACCESS_SW` before it, so the cache is read-only as
+//!   such\]. A word there given at construction reads its value; any
+//!   other reads zero \[assumption: SecureBoot's probe reads arbitrary
+//!   words and only compares them with themselves; no other reader is
+//!   seen to read an unconstructed one, and a fuse burnt nowhere reads
+//!   zero\].
 //! * `FUSE_PRIVATEKEYDISABLE` (`0x28`): once bit 0 is set,
 //!   `FUSE_PRIVATE_KEY0..4` read all ones "until the next reset"
 //!   (switchbrew); bits written can only be set \[assumption: the name and
@@ -75,6 +84,9 @@ pub const PRIVATEKEYDISABLE: u64 = 0x28;
 pub const FIRST_BOOTROM_PATCH_SIZE: u64 = 0x19C;
 pub const PRIVATE_KEY0: u64 = 0x1A4;
 const PRIVATE_KEY4: u64 = 0x1B4;
+
+/// Where the read-only words start (see the module).
+const READ_ONLY: u64 = 0x50;
 
 const CTRL_CMD: u32 = 0b11;
 const CMD_IDLE: u32 = 0;
@@ -280,6 +292,7 @@ impl MmioDevice for Fuse {
         let value = match offset {
             PRIVATE_KEY0..=PRIVATE_KEY4 if hidden => u32::MAX,
             FUSECTRL => state.registers.get(&offset).copied()? & !CTRL_STATE | STATE_IDLE,
+            READ_ONLY.. => state.registers.get(&offset).copied().unwrap_or(0),
             _ => state.registers.get(&offset).copied()?,
         };
         Some(u64::from(value))
@@ -306,6 +319,7 @@ impl MmioDevice for Fuse {
             PRIVATEKEYDISABLE => {
                 *state.registers.get_mut(&offset)? |= value;
             }
+            READ_ONLY.. => {}
             _ => {
                 state.registers.insert(offset, value);
             }
@@ -351,14 +365,27 @@ mod tests {
     }
 
     #[test]
-    fn registers_hold_what_they_were_given_and_refuse_the_rest() {
+    fn driver_registers_hold_what_they_were_given_and_refuse_the_rest() {
+        let fuse = block();
+        assert_eq!(fuse.read(CORE, FUSEADDR, 4), None);
+        fuse.write(CORE, FUSEADDR, 4, 7).unwrap();
+        assert_eq!(fuse.read(CORE, FUSEADDR, 4), Some(7));
+        assert_eq!(fuse.read(CORE, FUSECTRL, 4), Some(u64::from(STATE_IDLE)));
+    }
+
+    /// SecureBoot's probe of the cache (see the module).
+    #[test]
+    fn the_cache_ignores_writes_and_reads_zero_where_nothing_was_given() {
         let fuse = block();
         assert_eq!(fuse.read(CORE, 0x110, 4), Some(0x83));
-        assert_eq!(fuse.read(CORE, 0x114, 4), None);
         assert_eq!(fuse.read(CORE, 0x110, 2), None);
-        fuse.write(CORE, 0x114, 4, 7).unwrap();
-        assert_eq!(fuse.read(CORE, 0x114, 4), Some(7));
-        assert_eq!(fuse.read(CORE, FUSECTRL, 4), Some(u64::from(STATE_IDLE)));
+        assert_eq!(fuse.read(CORE, 0x2F8, 4), Some(0));
+        fuse.write(CORE, 0x110, 4, 7).unwrap();
+        fuse.write(CORE, 0x2F8, 4, 7).unwrap();
+        fuse.write(CORE, 0x50, 4, 7).unwrap();
+        assert_eq!(fuse.read(CORE, 0x110, 4), Some(0x83));
+        assert_eq!(fuse.read(CORE, 0x2F8, 4), Some(0));
+        assert_eq!(fuse.read(CORE, 0x50, 4), Some(0));
     }
 
     #[test]
@@ -425,10 +452,10 @@ mod tests {
     fn snapshot_round_trip() {
         let fuse = block();
         fuse.write(CORE, PRIVATEKEYDISABLE, 4, 1).unwrap();
-        fuse.write(CORE, 0x200, 4, 9).unwrap();
+        fuse.write(CORE, FUSEADDR, 4, 9).unwrap();
         let other = block();
         other.restore(&fuse.save().unwrap()).unwrap();
         assert_eq!(other.read(CORE, PRIVATE_KEY0, 4), Some(0xFFFF_FFFF));
-        assert_eq!(other.read(CORE, 0x200, 4), Some(9));
+        assert_eq!(other.read(CORE, FUSEADDR, 4), Some(9));
     }
 }

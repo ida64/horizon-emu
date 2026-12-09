@@ -116,11 +116,19 @@
 //!   sticky bits the drivers treat them as \[assumption\]. The soft setting
 //!   (bit 16) is an ordinary bit: the secure monitor sets it around its
 //!   context save and clears it afterwards and at every boot (TZRAM
-//!   `0x1F0142EF8`). Every requester that reaches this device is taken as
-//!   secure: the CCPLEX's non-secure world is stopped by the bus first
-//!   ([`super::apb_security`]), and the BPMP is a secure master
-//!   \[inference\]. So the security registers, the per-key bits and
-//!   `SE_TZRAM_SECURITY` hold what is written and gate nothing.
+//!   `0x1F0142EF8`). The security registers and `SE_TZRAM_SECURITY` hold
+//!   what is written and gate nothing: the CCPLEX's non-secure world is
+//!   stopped by the bus first ([`super::apb_security`]), and the BPMP is
+//!   a secure master \[inference\]. The one non-secure requester that
+//!   reaches the engine is the TSEC ([`crate::bus::TSEC`]); a slot whose
+//!   per-key bit is clear ignores its writes to the slot's key and IV
+//!   words and its access register \[inference: SecureBoot clears slot
+//!   13's per-key bit, then writes `0x7E` to its access register and
+//!   random words over its key (`SB@0x1b5b..0x1b87`), and the NX
+//!   bootloader's check after it requires the access register at `0x7F`
+//!   (text `0x4000C4D8..`), the secure monitor the key; nothing says
+//!   whether `SE_SECURITY`'s per-key setting, `NONSECURE` at that point,
+//!   takes part, so it does not here\].
 //! * Context save (`SE_OPERATION = CTX_SAVE`), what the secure monitor does
 //!   before SC7 (see "Context save" below), and [`Se::restore_context`],
 //!   what the boot ROM does on the warm boot after it.
@@ -166,8 +174,8 @@
 //! both RSA slots (`SE_RSA_KEYTABLE_ACCESS` = 2, Atmosphère's
 //! `ExpectedSeStickyBits` likewise) before it verifies package2's
 //! signature with RSA slot 0; what the permission keeps from a non-secure
-//! requester is not public, and every requester that reaches this device
-//! is taken as secure\].
+//! requester is not public, and the only one here, the TSEC, starts no
+//! operation\].
 //!
 //! # Context save
 //!
@@ -401,8 +409,11 @@ const VECTOR_PREVIOUS_MEMORY: u32 = 3;
 /// `SE_MAX_LAST_BLOCK_SIZE`).
 const LAST_BLOCK_MAX: u32 = 0xF_FFFF;
 /// `SE_CRYPTO_KEYTABLE_ADDR`: word (3:0; 0-7 key, 8-11 OIV, 12-15 UIV)
-/// and slot (7:4).
-const KEYTABLE_ADDR_FIELDS: u32 = 0xFF;
+/// and slot (7:4), and bit 9, which the TSEC's SecureBoot sets on every
+/// address it writes key words through (`SB@0x1a99`) and no other
+/// writer uses: a write-operation bit like `SE_RSA_KEYTABLE_ADDR`'s bit
+/// 10, redundant here for the same reason \[inference\].
+const KEYTABLE_ADDR_FIELDS: u32 = 0xFF | 1 << 9;
 /// `SE_CRYPTO_KEYTABLE_DST`: word quad (1:0) and slot (11:8).
 const KEYTABLE_DST_FIELDS: u32 = 0x3 | 0xF << 8;
 /// `SE_RSA_KEYTABLE_ADDR`: word (5:0), modulus rather than exponent (6),
@@ -802,12 +813,13 @@ impl MmioDevice for Se {
         self.served(result).map(u64::from)
     }
 
-    fn write(&self, _core: usize, offset: u64, size: u8, value: u64) -> Option<()> {
+    fn write(&self, core: usize, offset: u64, size: u8, value: u64) -> Option<()> {
+        let secure = crate::bus::master(core).1;
         let result = word(offset, size)
             .ok_or_else(|| format!("{size}-byte write at {offset:#x}"))
             .and_then(|offset| {
                 let mut state = self.state.lock().unwrap();
-                let written = state.write(self.memory.as_ref(), offset, value as u32);
+                let written = state.write(self.memory.as_ref(), offset, value as u32, secure);
                 let level = state.int_status & state.int_enable != 0;
                 drop(state);
                 if let Some(line) = self.interrupt.get() {
@@ -1113,14 +1125,18 @@ impl State {
         })
     }
 
-    /// Writes a register. A context save of the SRK answers the four words
-    /// it sends to the PMC.
+    /// Writes a register, for a secure requester or not. A context save
+    /// of the SRK answers the four words it sends to the PMC.
     fn write(
         &mut self,
         memory: &dyn EngineMemory,
         offset: u64,
         value: u32,
+        secure: bool,
     ) -> Result<Option<[u32; 4]>, Refusal> {
+        // A slot whose per-key bit is clear is the secure world's alone
+        // (see the module documentation).
+        let reaches = |perkey: u32, slot: usize| secure || perkey & 1 << slot != 0;
         let mut srk = None;
         match offset {
             SECURITY => {
@@ -1146,7 +1162,10 @@ impl State {
             }
             CRYPTO_SECURITY_PERKEY => self.crypto_perkey &= value,
             CRYPTO_KEYTABLE_ACCESS..=CRYPTO_KEYTABLE_ACCESS_LAST => {
-                self.slots[index(offset, CRYPTO_KEYTABLE_ACCESS)].access &= value;
+                let slot = index(offset, CRYPTO_KEYTABLE_ACCESS);
+                if reaches(self.crypto_perkey, slot) {
+                    self.slots[slot].access &= value;
+                }
             }
             CRYPTO_CONFIG => self.crypto_config = value,
             CRYPTO_LINEAR_CTR..=CRYPTO_LINEAR_CTR_LAST => {
@@ -1173,7 +1192,7 @@ impl State {
                 let (_, update) = permissions(word);
                 // A word whose update permission is gone keeps its value
                 // (see the module documentation).
-                if self.slots[slot].access & update != 0 {
+                if reaches(self.crypto_perkey, slot) && self.slots[slot].access & update != 0 {
                     self.slots[slot].words[word] = value;
                 }
             }
@@ -2024,6 +2043,9 @@ mod tests {
     use super::*;
     use crate::{boot::DramSize, memory::GuestRam, soc::mc};
 
+    /// A secure requester's master index.
+    const BPMP: usize = crate::boot::CORE_COUNT;
+
     /// `dram` as the engine reaches it, its SMMU client not attached.
     fn engine_dram(dram: &Arc<GuestRam>) -> DeviceMemory {
         DeviceMemory::new(
@@ -2107,13 +2129,13 @@ mod tests {
 
         fn write(&self, offset: u64, value: u32) {
             self.se
-                .write(0, offset, 4, value.into())
+                .write(BPMP, offset, 4, value.into())
                 .unwrap_or_else(|| panic!("write to {offset:#x}: {:?}", self.notes.take()));
         }
 
         fn read(&self, offset: u64) -> u32 {
             self.se
-                .read(0, offset, 4)
+                .read(BPMP, offset, 4)
                 .unwrap_or_else(|| panic!("read of {offset:#x}: {:?}", self.notes.take()))
                 as u32
         }
@@ -2359,6 +2381,40 @@ mod tests {
         bench.sha(7, true, &message[..256], None);
         bench.sha(7, false, &message[256..], Some(message.len()));
         assert_eq!(bench.hash(), sha2::Sha512::digest(&message)[..]);
+    }
+
+    /// SecureBoot's slot 13 sequence (see the module): once the slot's
+    /// per-key bit is clear, the TSEC's writes to its access register and
+    /// key words change nothing; a secure requester's still do.
+    #[test]
+    fn a_per_key_secure_slot_ignores_the_tsec() {
+        let bench = Bench::new();
+        let tsec = |offset: u64, value: u32| {
+            bench
+                .se
+                .write(crate::bus::TSEC, offset, 4, value.into())
+                .unwrap();
+        };
+        let key = hex(NIST_KEY);
+        for (word, bytes) in key.as_chunks::<4>().0.iter().enumerate() {
+            tsec(CRYPTO_KEYTABLE_ADDR, 13 << 4 | word as u32 | 1 << 9);
+            tsec(CRYPTO_KEYTABLE_DATA, u32::from_le_bytes(*bytes));
+        }
+        tsec(CRYPTO_SECURITY_PERKEY, !(1 << 13));
+        tsec(CRYPTO_KEYTABLE_ACCESS + 13 * 4, 0x7E);
+        for word in 0..4 {
+            tsec(CRYPTO_KEYTABLE_ADDR, 13 << 4 | word | 1 << 9);
+            tsec(CRYPTO_KEYTABLE_DATA, 0x5555_5555);
+        }
+        assert_eq!(bench.read(CRYPTO_SECURITY_PERKEY) & 0xFFFF, 0xDFFF);
+        assert_eq!(bench.read(CRYPTO_KEYTABLE_ACCESS + 13 * 4), 0x7F);
+        bench.key_words(0, 0, &key);
+        assert_eq!(
+            bench.aes(13, 0, ECB_ENCRYPT, &[0x5A; 16]),
+            bench.aes(0, 0, ECB_ENCRYPT, &[0x5A; 16])
+        );
+        bench.write(CRYPTO_KEYTABLE_ACCESS + 13 * 4, !LOCK_KEY_READ);
+        assert_eq!(bench.read(CRYPTO_KEYTABLE_ACCESS + 13 * 4), 0x7E);
     }
 
     #[test]

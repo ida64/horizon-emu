@@ -1,7 +1,7 @@
 //! TSEC, the Tegra security co-processor: a Falcon microcontroller with
 //! crypto extensions, `0x40000` bytes at `0x5450_0000` (Switchbrew "TSEC":
 //! THI at `+0`, the Falcon at `+0x1000`, its SCP at `+0x1400`, TFBIF at
-//! `+0x1600`).
+//! `+0x1600`, BAR0 at `+0x1700`, the Tegra glue at `+0x1800`).
 //!
 //! # The host interface
 //!
@@ -24,33 +24,74 @@
 //!   address is `DMATRFBASE << 8` plus `DMATRFFBOFFS`, the Falcon-side
 //!   offset `DMATRFMOFFS`. A code (`IMEM`) transfer moves one 256-byte
 //!   block whatever the size field says \[inference: package1ldr issues
-//!   0x10, size field 0, with a 0x100
-//!   stride\]; a data transfer moves `4 << SIZE` bytes (size field up to
-//!   6), either way (`WRITE`). The `SEC` and `CTXDMA` fields must be 0:
-//!   secure transfers and context DMA are not modeled.
+//!   0x10, size field 0, with a 0x100 stride\]; a data transfer moves
+//!   `4 << SIZE` bytes (size field up to 6), either way (`WRITE`). The
+//!   `SEC` and `CTXDMA` fields must be 0: secure transfers and context DMA
+//!   are not modeled.
 //! * `IMEMC`/`IMEMD`/`IMEMT` and `DMEMC`/`DMEMD`, port 0: programmed I/O
 //!   at the byte offset in bits 15:2 of the control register, with
-//!   auto-increment on write (bit 24) and read (bit 25). Secure uploads
-//!   (bits 28-31) are refused.
+//!   auto-increment on write (bit 24) and read (bit 25). `IMEMC` bit 28
+//!   uploads secret code: the page is secret once its last word is
+//!   written (envytools `vm.rst`), can only be run after the boot ROM
+//!   authenticated it, and reads back as `0xDEAD5EC1` through `IMEMD`.
 //! * `CPUCTL`: `STARTCPU` alone starts the processor (see below); the
 //!   register reads `HALTED` once the processor has stopped, 0 before
-//!   and while it runs.
-//! * `HWCFG`: the sizes of the two memories as they are here, 64 KiB
-//!   each, the reach of the 16-bit offsets \[assumption: the unit's real
-//!   sizes and its FIFO and queue depths, which read 0 here, are not
-//!   published; a firmware puts its stack at the top of the data memory
-//!   it is told of\].
+//!   and while it runs. The processor's own write of 0 (SecureBoot's, the
+//!   only one) changes nothing \[assumption\].
+//! * `HWCFG`: 0x80 pages of code memory and 0x40 of data memory (32 and
+//!   16 KiB) \[inference: the 23.5.0 firmware puts its stack at the top
+//!   of the data memory `HWCFG` gives, needs at least 0x4000 bytes there,
+//!   scrubs it in a loop that only runs for a size field below 0x100, and
+//!   fills code pages up to 0x8000; the unit's real sizes are not
+//!   published\]. `HWCFG1` reads the core revision 5 in bits 3:0, which
+//!   Keygen requires, and 0 elsewhere \[assumption\].
 //!
-//! Everything else in the block (THI, SCP, TFBIF, the other Falcon
-//! registers) is refused with a note.
+//! The processor's own registers beyond the Falcon's, as the firmware of
+//! package1 uses them (offsets from Switchbrew's table):
 //!
-//! The DMA engine reaches memory through the memory controller, without
-//! the SMMU (a TSEC address space enabled in `MC_SMMU_TSEC_ASID` is
-//! refused): DRAM directly, and IRAM and MMIO through the controller's AHB
-//! redirect aperture `MC_IRAM_BOM..MC_IRAM_TOM`, which package1ldr opens
-//! from 0x4000_0000 to 0x8000_0000 so that the TSEC reaches IRAM and all
-//! MMIO (Switchbrew "Package1", 6.2.0+). That side of the bus is the
-//! machine's, through [`TsecSoc`].
+//! * `SERRSTAT` (`+0x1244`) reads 0: no secure IO access ever errs here.
+//! * `SCP_CTL1` (`+0x1404`), `SCP_CTL_LOCK` (`+0x140C`), `SCP_RND_CTL0`,
+//!   `_CTL1`, `_CTL11` (`+0x1500`, `+0x1504`, `+0x152C`), `TEGRA_CTL`
+//!   (`+0x1838`) hold what is written, 0 at reset \[assumption\]; they set
+//!   up hardware whose behaviour here does not depend on them.
+//! * `SCP_CTL_PKEY` (`+0x1418`): the request bit (0) reloads the KFUSE
+//!   private key into the crypto unit at once, and bit 1 (loaded) reads
+//!   set from then on \[assumption: the KFUSE block is ready, as
+//!   package1ldr makes sure\].
+//! * `SCP_RNG_STAT0` (`+0x1470`) bit 0 (ready) reads set once `SCP_CTL1`
+//!   bit 12 enables the generator \[assumption\].
+//! * `TFBIF_TRANSCFG` (`+0x1644`) holds what is written: a nibble per DMA
+//!   port, whose value 1 sends the port's transfers past the SMMU to
+//!   physical addresses (Switchbrew "TSEC_TFBIF_TRANSCFG"); SecureBoot
+//!   writes `0x11111111`.
+//! * BAR0 (`+0x1700` `CTL`, `+0x1704` `ADDR`, `+0x1708` `DATA`, `+0x170C`
+//!   `TIMEOUT`): writing `CTL` with bit 31 and bit 0 (read) or bit 1
+//!   (write), byte mask 0xF in bits 7:4, makes one 32-bit access at `ADDR`
+//!   of the host1x side, which is where Keygen and SecureBoot reach the
+//!   host1x magic and SOR1's HDCP registers; `CTL`'s status (bits 14:12)
+//!   then reads 0, or 2 if nothing answers there \[assumption: the error
+//!   code, from SecureBoot's handling of it\]. Other byte masks are
+//!   refused.
+//!
+//! Everything else in the block (THI, the rest of the SCP, TFBIF and the
+//! glue) is refused with a note.
+//!
+//! # Memory
+//!
+//! The DMA engine, the host's and the processor's, reaches memory through
+//! the memory controller: past the SMMU when the port's `TFBIF_TRANSCFG`
+//! nibble says so or the TSEC's address space is disabled in
+//! `MC_SMMU_TSEC_ASID` (an enabled one is refused); DRAM directly, IRAM
+//! and MMIO through the controller's AHB redirect aperture
+//! `MC_IRAM_BOM..MC_IRAM_TOM`, which package1ldr opens from 0x4000_0000 to
+//! 0x8000_0000 so that the TSEC reaches IRAM and all MMIO (Switchbrew
+//! "Package1", 6.2.0+). That side of the bus is the machine's, through
+//! [`TsecSoc`]. An address in neither, or one of the aperture where no
+//! device answers, reads all ones and drops writes \[assumption: what
+//! SecureBoot's own anti-tamper probes require of the hardware: it
+//! shrinks the aperture and requires random addresses then to read
+//! `0xFFFFFFFF` and keep no write, and requires the same of addresses
+//! with no memory behind them\].
 //!
 //! # The processor
 //!
@@ -58,13 +99,19 @@
 //! ([`crate::falcon`]): its code is IMEM, mapped page by page as the
 //! uploads say (a code transfer maps the page at the external offset, a
 //! page written through `IMEMD` at the tag in `IMEMT`), its data is
-//! DMEM, and its IO space is this
-//! block's registers: the processor's address `a` is the register the
-//! host has at `0x1000 + (a >> 6)`, so its mailboxes are the host's.
-//! `IRQSTAT` bits enabled in `IRQMASK` and routed to the processor by
-//! `IRQDEST` interrupt it. `exit` and a trap inside a trap handler stop
-//! it (`CPUCTL` reads `HALTED`, `IRQSTAT` gets `HALT`), and the host may
-//! start it again at `BOOTVEC`.
+//! DMEM, and its IO space is this block's registers: the processor's
+//! address `a` is the register the host has at `0x1000 + (a >> 6)`, so
+//! its mailboxes are the host's. `IRQSTAT` bits enabled in `IRQMASK` and
+//! routed to the processor by `IRQDEST` interrupt it. `exit` and a trap
+//! inside a trap handler stop it (`CPUCTL` reads `HALTED`, `IRQSTAT` gets
+//! `HALT`), and the host may start it again at `BOOTVEC`.
+//!
+//! Its transfers (`xdld`, `xdst`) move between DMEM and external memory
+//! as above, on the data port of `$xtargets` bits 10:8 \[inference: the
+//! firmware leaves `$xtargets` 0\], complete when issued, so the waits
+//! return at once; or, after `cxset`, to and from the crypto unit. The
+//! crypto unit, the secure modes and the hidden boot ROM that
+//! authenticates secret code before it runs are [`scp`]'s.
 //!
 //! \[decision\] The processor has no clock of its own here. It runs
 //! inside the host's accesses of this block (`Tsec::advance`): at its
@@ -74,133 +121,28 @@
 //! host's answer in a mailbox). So the host never sees it half way
 //! through work that a console's Falcon, clocked at hundreds of MHz,
 //! would have done within microseconds; work that takes a console
-//! longer is done too early here.
+//! longer is done too early here. package1ldr starts the TSEC firmware
+//! of package1 and spins without reading anything back (`tsec_boot`,
+//! text 0xBB4): the whole firmware runs within its `CPUCTL` write, on
+//! the BPMP's thread, and what it does to the SoC (the BPMP held in
+//! reset and halted by the flow controller, its exception vectors set,
+//! then released) has happened by the time the write returns.
 //!
 //! What the processor cannot do here is refused, and the host's access it
-//! happened in with it: the secure modes and the crypto coprocessor
-//! (below), transfers the processor starts itself, and registers of this
-//! block that are not modeled.
-//!
-//! # The 23.5.0 firmware: modeled by what it leaves behind
-//!
-//! package1ldr (BPMP) loads NVIDIA's and Nintendo's signed TSEC firmware
-//! from its own data (IRAM 0x4001_0E00, 0x3300 bytes, 51 IMEM transfers),
-//! sets MAILBOX1 to 0 and MAILBOX0 to 1, writes the magic 0x34C2E1DA to
-//! HOST1X+0x3300, sets BOOTVEC to 0, starts the processor and spins
-//! forever: it reads nothing back (package1ldr `tsec_boot`, text 0xBB4).
-//! The firmware's authenticated parts run in Heavy Secure mode, keyed by
-//! secrets inside the chip, and are encrypted, so they cannot run here.
-//! For this firmware no Falcon instruction is executed. Instead, starting the processor
-//! with exactly the firmware of 23.5.0 (SHA-256 of IMEM `0..0x3300`,
-//! [`FIRMWARE_SHA256`]) and BOOTVEC 0 does at once what Switchbrew's
-//! account of that firmware ("TSEC Firmware", SecureBootLdr and
-//! SecureBoot, 8.1.0+) says it leaves behind:
-//!
-//! 1. The checks Switchbrew lists whose expected values are public are
-//!    made, each a refusal if it fails: `FUSE_SKU_INFO` is 0x83,
-//!    `CLK_RST_CONTROLLER_CLK_SOURCE_TSEC` is 2, the AHB aperture is
-//!    0x4000_0000..0x8000_0000, and HOST1X+0x3300 holds 0x34C2E1DA
-//!    \[assumption: SecureBoot's failure path, random keyslots and a BPMP
-//!    left spinning, is not modeled\]. The other anti-tamper tests (random
-//!    CAR toggles, memory-transfer and TZRAM tests, the SMMU/fuse
-//!    virtualization probe) are not made.
-//! 2. `car_init` ("Initialize CAR registers", Switchbrew) puts the boot
-//!    ROM's two devices back into reset: SDMMC4, which the ROM read the
-//!    BCT and package1 from, and USBD, whose PHY it always brings up
-//!    \[inference: the ROM takes both out of reset and never puts them
-//!    back (ROM `0x111B78`, `0x106CD0`; the driver's shut-down, `0x112946`,
-//!    has no caller), neither package1ldr nor the NX bootloader touches
-//!    them before the bootloader's hardware-state check, which requires
-//!    both resets asserted (`RST_DEVICES_L` bits 15 and 22), and this is
-//!    the only step in between that writes the clock and reset
-//!    controller. What else it writes is not public; every other register
-//!    the check reads already has its value without it\].
-//! 3. PK11 at IRAM 0x4001_6FE0 (size word, IV at +0x10, ciphertext at
-//!    +0x20, CMAC trailer after it) is checked with AES-CMAC under
-//!    `package1_mac_key_08` and decrypted in place with AES-128-CBC under
-//!    `package1_key_08`; its header is checked and its NX-bootloader entry
-//!    found exactly as package1ldr's own (unreachable) parser does
-//!    (text 0xA10/0xA80; the key and mode were established by decrypting
-//!    this package1 with the key set). A size above 0x287F0, a CMAC mismatch or a
-//!    bad header is refused \[inference: the firmware checks; what it does
-//!    then is not public\].
-//! 4. Security engine keyslot 0x0D gets `tsec_root_key_02` and keyslot
-//!    0x0C `tsec_key`, in that order, and slot 0x0D is made secure-only
-//!    (its bit of `SE_CRYPTO_SECURITY_PERKEY` cleared) while both keep
-//!    every access permission \[inference: the NX bootloader's
-//!    hardware-state check, function 0x4000_2A7C, run right after the
-//!    TSEC, wants SE+0x280 to read 0xDFFF under mask 0xFFFF (only bit 13
-//!    clear) and the access registers of slots 0..13 (SE+0x284..0x2B8) to
-//!    read 0x7F; neither the boot ROM nor package1ldr writes them, and no
-//!    public source describes SecureBoot's keyslot locks\].
-//! 5. `EVP_COP_RESET_VECTOR` (0x6000_F200) gets the entry (`set_excp_vec`)
-//!    \[assumption: only the reset vector; Switchbrew names the call
-//!    without saying which vectors\].
-//! 6. MAILBOX1 reads 0xB0B0B0B0 (SecureBootLdr's success write), DMEM is
-//!    cleared, the processor is halted (`CPUCTL` `HALTED`, `IRQSTAT`
-//!    `HALT` pending).
-//! 7. The machine restarts the BPMP in ARM state at the entry
-//!    ([`TsecSoc::restart_bpmp`]). Switchbrew has SecureBoot halt the BPMP
-//!    through the flow controller, set its vectors and resume it; a BPMP
-//!    spinning with interrupts masked leaves its loop only through a reset,
-//!    so the restart is \[inference\] and what triggers it on a console
-//!    (a CAR COP reset or the flow controller) is not public. The NX
-//!    bootloader's entry sets its mode and registers itself, so any
-//!    register file is equivalent (its first instructions, at 0x4002_E104).
-//!
-//! After this run a second start, and DMA or memory-port access, are
-//! refused: what the firmware rewrote and locked in its memories is not
-//! known. Any other firmware (another digest, another extent of IMEM
-//! written, another boot vector) is not modeled this way: it runs on the
-//! processor, as above.
-//!
-//! Timing: all of this happens within the BPMP's `CPUCTL` write, on the
-//! writing core's thread, before the write returns. On a console it takes
-//! an unpublished time, which package1ldr never measures (it spins without
-//! reading a timer); the restart request is the machine's to apply after
-//! the current instruction.
-//!
-//! # Honesty limit: what comes from the key set
-//!
-//! On a console every value the firmware leaves is computed inside the
-//! TSEC from hardware secrets. Here the following come from the key set
-//! ([`crate::keys::KeySet`]), by name, as published derivations of those
-//! secrets; none is computed by the model from TSEC hardware:
-//!
-//! * `tsec_key` (keyslot 0x0C): Keygen's console-unique output (from the
-//!   Falcon's csecrets and the KFUSE private key). It is this console's
-//!   only if the key set is.
-//! * `tsec_root_key_02` (keyslot 0x0D), `package1_key_08` (PK11
-//!   decryption) and `package1_mac_key_08` (PK11 CMAC): on hardware the
-//!   SecureBoot stage derives them (csigenc of `tsec_root_kek_02`,
-//!   `package1_kek_02`, `package1_mac_kek_02` with the image's auth
-//!   signature at IMEM 0x2F00); the keks never leave the TSEC.
-//!
-//! Not modeled, refused where it would be read: the SOR1 HDCP registers
-//! Keygen writes the TSEC key into, the SCP's state, what `car_init`
-//! writes beyond those two resets, `ccplex_init`'s side effects, any lock
-//! of keyslots 0x0C/0x0D beyond
-//! slot 0x0D's per-key bit, the PK11 header, IV and CMAC bytes around the plaintext
-//! (left as they were).
+//! happened in with it.
 
-use std::{
-    fmt,
-    sync::{Arc, Mutex, OnceLock},
-};
+mod scp;
 
-use aes::{
-    Aes128,
-    cipher::{BlockDecrypt, KeyInit},
-};
+use std::sync::{Arc, Mutex, OnceLock};
+
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
+use self::scp::{Redirect, Scp, Secrets};
 use super::{Notes, mc::DeviceMemory};
 use crate::{
     bus::MmioDevice,
     falcon,
-    keys::{Key, KeySet},
-    secmon::crypto::cmac,
+    keys::KeySet,
     snapshot::{Snapshot, SnapshotError, decode, encode},
 };
 
@@ -213,7 +155,7 @@ pub const SMMU_TSEC_ASID: u64 = 0x294;
 
 /// Where the Falcon's registers start, relative to [`BASE`].
 const FALCON: u64 = 0x1000;
-/// Falcon registers, relative to [`BASE`] (Switchbrew "TSEC").
+
 const IRQSSET: u64 = 0x1000;
 const IRQSCLR: u64 = 0x1004;
 const IRQSTAT: u64 = 0x1008;
@@ -234,11 +176,26 @@ const DMATRFBASE: u64 = 0x1110;
 const DMATRFMOFFS: u64 = 0x1114;
 const DMATRFCMD: u64 = 0x1118;
 const DMATRFFBOFFS: u64 = 0x111C;
+const HWCFG1: u64 = 0x112C;
 const IMEMC: u64 = 0x1180;
 const IMEMD: u64 = 0x1184;
 const IMEMT: u64 = 0x1188;
 const DMEMC: u64 = 0x11C0;
 const DMEMD: u64 = 0x11C4;
+const SERRSTAT: u64 = 0x1244;
+const SCP_CTL1: u64 = 0x1404;
+const SCP_CTL_LOCK: u64 = 0x140C;
+const SCP_CTL_PKEY: u64 = 0x1418;
+const SCP_RNG_STAT0: u64 = 0x1470;
+const SCP_RND_CTL0: u64 = 0x1500;
+const SCP_RND_CTL1: u64 = 0x1504;
+const SCP_RND_CTL11: u64 = 0x152C;
+const TFBIF_TRANSCFG: u64 = 0x1644;
+const BAR0_CTL: u64 = 0x1700;
+const BAR0_ADDR: u64 = 0x1704;
+const BAR0_DATA: u64 = 0x1708;
+const BAR0_TIMEOUT: u64 = 0x170C;
+const TEGRA_CTL: u64 = 0x1838;
 
 const CPUCTL_STARTCPU: u32 = 1 << 1;
 const CPUCTL_HALTED: u32 = 1 << 4;
@@ -253,138 +210,73 @@ const DMATRFCMD_WRITE: u32 = 1 << 5;
 const DMATRFCMD_SIZE_SHIFT: u32 = 8;
 const DMATRFCMD_SIZE: u32 = 7 << DMATRFCMD_SIZE_SHIFT;
 const DMATRFCMD_CTXDMA: u32 = 7 << 12;
-/// `DMATRFMOFFS` bits 15:0.
+/// `DMATRFMOFFS`: the offset field, wide enough for 64 KiB.
 const DMATRFMOFFS_OFFS: u32 = 0xFFFF;
-/// Memory port control: byte offset (`OFFS` bits 7:2, `BLK` bits 15:8),
-/// auto-increment on write and on read.
+/// Memory port control: the byte offset (bits 15:2), auto-increment on
+/// write and on read, secret upload.
 const PORT_OFFSET: u32 = 0xFFFC;
 const PORT_AINCW: u32 = 1 << 24;
 const PORT_AINCR: u32 = 1 << 25;
-/// The bits of a port control register this model knows the meaning of.
+const PORT_SECRET: u32 = 1 << 28;
+/// What the ports do here; other control bits are refused.
 const PORT_MODELED: u32 = PORT_OFFSET | PORT_AINCW | PORT_AINCR;
-/// `IMEMT` bits 15:0.
+/// `IMEMT`'s tag field: a virtual page index.
 const IMEMT_TAG: u32 = 0xFFFF;
-/// Size of each memory here: what the 16-bit offsets reach.
-const MEMORY_SIZE: usize = 0x1_0000;
-/// A code transfer's block.
+/// What a secret code word reads as through `IMEMD` (envytools `vm.rst`).
+const SECRET_WORD: u32 = 0xDEAD_5EC1;
+const HWCFG1_CORE_REVISION: u32 = 5;
+const SCP_CTL1_RNG_ENABLE: u32 = 1 << 12;
+const SCP_PKEY_REQUEST: u32 = 1 << 0;
+const SCP_PKEY_LOADED: u32 = 1 << 1;
+const BAR0_READ: u32 = 1 << 0;
+const BAR0_WRITE: u32 = 1 << 1;
+const BAR0_BYTE_MASK: u32 = 0xF << 4;
+const BAR0_STATUS: u32 = 7 << 12;
+const BAR0_STATUS_ERROR: u32 = 2 << 12;
+const BAR0_INIT: u32 = 1 << 31;
+
+const IMEM_SIZE: usize = 0x8000;
+const DMEM_SIZE: usize = 0x4000;
+/// Bytes per code page.
 const IMEM_BLOCK: usize = 0x100;
 
-/// Memory controller registers (public Linux/hekate `mc` offsets).
+/// Memory controller registers the DMA path depends on.
 const MC_IRAM_BOM: u64 = 0x65C;
 const MC_IRAM_TOM: u64 = 0x660;
 const MC_SMMU_ASID_ENABLE: u32 = 1 << 31;
 const DRAM_BASE: u64 = 0x8000_0000;
 
-/// SHA-256 of the TSEC firmware 23.5.0's Erista package1ldr loads: IMEM
-/// `0..0x3300`, from package1 offset 0xE00 (`tsec_boot`'s 51 transfers
-/// from IRAM 0x4001_0E00).
-pub const FIRMWARE_SHA256: &str =
-    "3b71f74c88cff331876ca8585b4e4dbe37d07450c24d043ce02a49ef889d5b38";
-const FIRMWARE_SIZE: u32 = 0x3300;
+/// Instructions the processor runs within one access of the host at most:
+/// far more than the firmware of package1 needs, which runs to its end
+/// within package1ldr's start.
+const BUDGET: u64 = 500_000_000;
 
-/// Inputs the firmware checks (Switchbrew "TSEC Firmware", "TSEC").
-const FUSE_SKU_INFO: u32 = 0x7000_F910;
-const SKU_INFO: u32 = 0x83;
-const CLK_SOURCE_TSEC: u32 = 0x6000_61F4;
-const TSEC_CLOCK_SOURCE: u32 = 2;
-/// HOST1X+0x3300, where package1ldr leaves the magic \[inference: by
-/// [`super::host1x`]'s layout, syncpoint 160's value register\].
-const HOST1X_MAGIC_AT: u32 = 0x5000_3300;
-const HOST1X_MAGIC: u32 = 0x34C2_E1DA;
-const IRAM_APERTURE: (u32, u32) = (0x4000_0000, 0x8000_0000);
+/// Why the AHB side did not complete an access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AhbFault {
+    /// No device answers at the address.
+    NoDevice,
+    /// The device there does not model the access.
+    Refused(String),
+}
 
-/// The PK11 blob in IRAM: size word, IV at +0x10, ciphertext at +0x20,
-/// then its CMAC.
-const PK11_BLOB: u32 = 0x4001_6FE0;
-const PK11_IV: usize = 0x10;
-const PK11_DATA: usize = 0x20;
-const PK11_HEADER: u64 = 0x20;
-/// package1ldr's bound on the size word (its `find_pk11`, text 0xA10).
-const PK11_MAX_SIZE: usize = 0x287F0;
-
-const TSEC_KEY_SLOT: usize = 0x0C;
-const TSEC_ROOT_KEY_SLOT: usize = 0x0D;
-const EVP_COP_RESET_VECTOR: u32 = 0x6000_F200;
-/// SecureBootLdr's success value in MAILBOX1 (Switchbrew "SCRATCH1").
-const BOOT_SUCCESS: u32 = 0xB0B0_B0B0;
-/// `CLK_RST_CONTROLLER_RST_DEV_L_SET` and the resets `car_init` asserts
-/// there: USBD (bit 22) and SDMMC4 (bit 15); see the module.
-const RST_DEV_L_SET: u32 = 0x6000_6300;
-const CAR_INIT_RESETS: u32 = 1 << 22 | 1 << 15;
-
-/// The rest of the SoC as the TSEC reaches it and acts on it.
+/// The rest of the SoC as the TSEC reaches it: the AHB side of the memory
+/// controller's IRAM aperture (IRAM and MMIO), and the same devices as
+/// BAR0 reaches them.
 ///
-/// Called from within the BPMP's write of `CPUCTL` and of `DMATRFCMD`, on
-/// the thread that made it.
+/// Called from within the host's accesses of this block, on the thread
+/// that made them.
 pub trait TsecSoc: Send + Sync {
-    /// Reads `buffer.len()` bytes at `address` on the AHB side of the
-    /// memory controller's IRAM aperture: IRAM and MMIO. MMIO registers
-    /// are read as single aligned 4-byte accesses.
-    fn ahb_read(&self, address: u32, buffer: &mut [u8]) -> Option<()>;
-    /// Writes `data` at `address` there, likewise.
-    fn ahb_write(&self, address: u32, data: &[u8]) -> Option<()>;
-    /// Loads `key` into AES keyslot `slot` of the security engine;
-    /// `secure_only` clears the slot's bit of `SE_CRYPTO_SECURITY_PERKEY`,
-    /// leaving its access permissions as they are.
-    fn load_se_keyslot(&self, slot: usize, key: &Key, secure_only: bool) -> Option<()>;
-    /// Restarts the BPMP in ARM state at `entry`, once the current
-    /// instruction has finished.
-    fn restart_bpmp(&self, entry: u32) -> Option<()>;
-}
-
-/// The key set's values the modeled firmware leaves behind or uses; see
-/// the module's honesty limit.
-#[derive(Clone)]
-pub struct SecureBootKeys {
-    tsec_key: Key,
-    tsec_root_key: Key,
-    package1_key: Key,
-    package1_mac_key: Key,
-}
-
-impl SecureBootKeys {
-    /// The names the 23.5.0 firmware's values go by: `tsec_key`,
-    /// `tsec_root_key_02`, `package1_key_08`, `package1_mac_key_08`.
-    /// `Err` lists the missing names.
-    pub fn from_key_set(keys: &KeySet) -> Result<Self, String> {
-        let found = [
-            ("tsec_key", keys.tsec_key()),
-            ("tsec_root_key_02", keys.tsec_root_key(2)),
-            ("package1_key_08", keys.package1_key(8)),
-            ("package1_mac_key_08", keys.package1_mac_key(8)),
-        ];
-        match found {
-            [
-                (_, Some(tsec_key)),
-                (_, Some(tsec_root_key)),
-                (_, Some(package1_key)),
-                (_, Some(package1_mac_key)),
-            ] => Ok(Self {
-                tsec_key: *tsec_key,
-                tsec_root_key: *tsec_root_key,
-                package1_key: *package1_key,
-                package1_mac_key: *package1_mac_key,
-            }),
-            _ => Err(found
-                .iter()
-                .filter(|(_, key)| key.is_none())
-                .map(|(name, _)| *name)
-                .collect::<Vec<_>>()
-                .join(", ")),
-        }
-    }
-}
-
-/// Key values stay out of logs.
-impl fmt::Debug for SecureBootKeys {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SecureBootKeys { .. }")
-    }
+    /// Reads `buffer.len()` bytes at `address`. MMIO registers are read as
+    /// single aligned 4-byte accesses.
+    fn ahb_read(&self, address: u32, buffer: &mut [u8]) -> Result<(), AhbFault>;
+    /// Writes `data` at `address`, likewise.
+    fn ahb_write(&self, address: u32, data: &[u8]) -> Result<(), AhbFault>;
 }
 
 struct Wiring {
     soc: Arc<dyn TsecSoc>,
-    keys: Result<SecureBootKeys, String>,
+    secrets: Secrets,
 }
 
 /// A code page's entry in the processor's TLB.
@@ -400,9 +292,6 @@ const TLB_USABLE: u8 = 1 << 0;
 const TLB_BUSY: u8 = 1 << 1;
 const TLB_SECRET: u8 = 1 << 2;
 
-/// Instructions the processor runs within one access of the host.
-const BUDGET: u32 = 5_000_000;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Cpu {
     /// Out of reset, never started.
@@ -413,8 +302,14 @@ enum Cpu {
     Sleeping,
     /// Stopped by `exit` or a trap inside a trap handler.
     Exited,
-    /// The 23.5.0 firmware has done its work and halted.
-    Halted,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct Bar0 {
+    control: u32,
+    address: u32,
+    data: u32,
+    timeout: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -437,18 +332,24 @@ struct State {
     dmem_port: u32,
     imem: Vec<u8>,
     dmem: Vec<u8>,
-    /// IMEM bytes from 0 to the highest the host has written.
-    imem_loaded: u32,
     /// The code memory's page table: an entry per physical page.
     tlb: Vec<Tlb>,
     core: falcon::Falcon,
+    scp: Scp,
+    scp_control: u32,
+    scp_lock: u32,
+    scp_pkey: u32,
+    random_control: [u32; 3],
+    tegra_control: u32,
+    transcfg: u32,
+    bar0: Bar0,
     /// The processor waits for the host ([`Tsec::advance`]).
     waiting: bool,
     cpu: Cpu,
 }
 
-impl Default for State {
-    fn default() -> Self {
+impl State {
+    fn new(seed: u64) -> Self {
         Self {
             irq_status: 0,
             irq_mode: 0,
@@ -465,15 +366,31 @@ impl Default for State {
             imem_port: 0,
             imem_tag: 0,
             dmem_port: 0,
-            imem: vec![0; MEMORY_SIZE],
-            dmem: vec![0; MEMORY_SIZE],
-            imem_loaded: 0,
-            tlb: vec![Tlb::default(); MEMORY_SIZE / IMEM_BLOCK],
+            imem: vec![0; IMEM_SIZE],
+            dmem: vec![0; DMEM_SIZE],
+            tlb: vec![Tlb::default(); IMEM_SIZE / IMEM_BLOCK],
             core: falcon::Falcon::default(),
+            scp: Scp::new(seed),
+            scp_control: 0,
+            scp_lock: 0,
+            scp_pkey: 0,
+            random_control: [0; 3],
+            tegra_control: 0,
+            transcfg: 0,
+            bar0: Bar0::default(),
             waiting: false,
             cpu: Cpu::Stopped,
         }
     }
+}
+
+/// Where a transfer of external memory goes.
+enum Route {
+    /// The AHB side of the IRAM aperture, at this address.
+    Ahb(u32),
+    Dram,
+    /// Nothing: reads all ones, writes dropped.
+    Miss,
 }
 
 pub struct Tsec {
@@ -485,23 +402,24 @@ pub struct Tsec {
 }
 
 impl Tsec {
-    /// `memory` is the TSEC's memory client ([`SMMU_TSEC_ASID`]).
-    pub fn new(memory: DeviceMemory, notes: Arc<Notes>) -> Self {
+    /// `memory` is the TSEC's memory client ([`SMMU_TSEC_ASID`]); `seed`
+    /// seeds its crypto unit's random numbers.
+    pub fn new(memory: DeviceMemory, notes: Arc<Notes>, seed: u64) -> Self {
         Self {
-            state: Mutex::default(),
+            state: Mutex::new(State::new(seed)),
             memory,
             wiring: OnceLock::new(),
             notes,
         }
     }
 
-    /// Connects the TSEC to the rest of the SoC and gives it the key set's
-    /// values ([`SecureBootKeys`]); a key set without them makes the start
-    /// of the firmware refuse, naming them. Once per machine.
+    /// Connects the TSEC to the rest of the SoC and gives its crypto unit
+    /// the key set's values of its hardware secrets ([`scp`]). Once per
+    /// machine.
     pub fn connect(&self, soc: Arc<dyn TsecSoc>, keys: &KeySet) {
         let wiring = Wiring {
             soc,
-            keys: SecureBootKeys::from_key_set(keys),
+            secrets: Secrets::from_key_set(keys),
         };
         if self.wiring.set(wiring).is_err() {
             panic!("the TSEC is connected once");
@@ -518,7 +436,7 @@ impl Tsec {
         }
     }
 
-    fn soc(&self, what: &str) -> Result<&Wiring, String> {
+    fn wiring(&self, what: &str) -> Result<&Wiring, String> {
         self.wiring
             .get()
             .ok_or_else(|| format!("{what} before the machine connected the TSEC to the SoC"))
@@ -530,10 +448,11 @@ impl Tsec {
             .ok_or_else(|| format!("memory controller register {offset:#x} unreadable"))
     }
 
-    /// Where a transfer of `len` bytes at external `address` goes: `Some`
-    /// AHB address inside the IRAM aperture, `None` for DRAM.
-    fn route(&self, address: u64, len: usize) -> Result<Option<u32>, String> {
-        if self.mc_register(SMMU_TSEC_ASID)? & MC_SMMU_ASID_ENABLE != 0 {
+    /// Where a transfer of `len` bytes at external `address` on DMA port
+    /// `port` goes.
+    fn route(&self, transcfg: u32, port: u32, address: u64, len: usize) -> Result<Route, String> {
+        let physical = transcfg >> (4 * port) & 0xF == 1;
+        if !physical && self.mc_register(SMMU_TSEC_ASID)? & MC_SMMU_ASID_ENABLE != 0 {
             return Err(format!(
                 "DMA at {address:#x} through the SMMU (MC_SMMU_TSEC_ASID enabled) is not modeled"
             ));
@@ -547,41 +466,60 @@ impl Tsec {
             if address < BASE + SIZE && BASE < end {
                 return Err(format!("DMA at {address:#x} into the TSEC's own registers"));
             }
-            return Ok(Some(address as u32));
+            return Ok(Route::Ahb(address as u32));
         }
         if address >= DRAM_BASE {
-            return Ok(None);
+            return Ok(Route::Dram);
         }
-        Err(format!(
-            "DMA at {address:#x}..{end:#x}: outside DRAM and the memory controller's \
-             IRAM aperture {bottom:#x}..{top:#x}"
-        ))
+        Ok(Route::Miss)
     }
 
-    fn dma_read(&self, address: u64, buffer: &mut [u8]) -> Result<(), String> {
-        let done = match self.route(address, buffer.len())? {
-            Some(ahb) => self.soc("DMA")?.soc.ahb_read(ahb, buffer),
-            None => self.memory.ram().read(address, buffer),
+    fn dma_read(
+        &self,
+        transcfg: u32,
+        port: u32,
+        address: u64,
+        buffer: &mut [u8],
+    ) -> Result<(), String> {
+        let done = match self.route(transcfg, port, address, buffer.len())? {
+            Route::Ahb(ahb) => self.wiring("DMA")?.soc.ahb_read(ahb, buffer),
+            Route::Dram => self
+                .memory
+                .ram()
+                .read(address, buffer)
+                .ok_or(AhbFault::Refused("outside DRAM".into())),
+            Route::Miss => Err(AhbFault::NoDevice),
         };
-        done.ok_or_else(|| {
-            format!(
-                "DMA read of {:#x} bytes at {address:#x} failed",
+        match done {
+            Ok(()) => Ok(()),
+            Err(AhbFault::NoDevice) => {
+                buffer.fill(0xFF);
+                Ok(())
+            }
+            Err(AhbFault::Refused(why)) => Err(format!(
+                "DMA read of {:#x} bytes at {address:#x}: {why}",
                 buffer.len()
-            )
-        })
+            )),
+        }
     }
 
-    fn dma_write(&self, address: u64, data: &[u8]) -> Result<(), String> {
-        let done = match self.route(address, data.len())? {
-            Some(ahb) => self.soc("DMA")?.soc.ahb_write(ahb, data),
-            None => self.memory.ram().write(address, data),
+    fn dma_write(&self, transcfg: u32, port: u32, address: u64, data: &[u8]) -> Result<(), String> {
+        let done = match self.route(transcfg, port, address, data.len())? {
+            Route::Ahb(ahb) => self.wiring("DMA")?.soc.ahb_write(ahb, data),
+            Route::Dram => self
+                .memory
+                .ram()
+                .write(address, data)
+                .ok_or(AhbFault::Refused("outside DRAM".into())),
+            Route::Miss => Err(AhbFault::NoDevice),
         };
-        done.ok_or_else(|| {
-            format!(
-                "DMA write of {:#x} bytes at {address:#x} failed",
+        match done {
+            Ok(()) | Err(AhbFault::NoDevice) => Ok(()),
+            Err(AhbFault::Refused(why)) => Err(format!(
+                "DMA write of {:#x} bytes at {address:#x}: {why}",
                 data.len()
-            )
-        })
+            )),
+        }
     }
 
     /// A read by the host: the processor, if it runs, has first gone as
@@ -668,12 +606,10 @@ impl Tsec {
             IDLESTATE => u32::from(s.cpu == Cpu::Running),
             CPUCTL => match s.cpu {
                 Cpu::Stopped | Cpu::Running | Cpu::Sleeping => 0,
-                Cpu::Exited | Cpu::Halted => CPUCTL_HALTED,
+                Cpu::Exited => CPUCTL_HALTED,
             },
-            HWCFG => {
-                let pages = (MEMORY_SIZE / IMEM_BLOCK) as u32;
-                pages | pages << 9
-            }
+            HWCFG => (IMEM_SIZE / IMEM_BLOCK) as u32 | ((DMEM_SIZE / IMEM_BLOCK) as u32) << 9,
+            HWCFG1 => HWCFG1_CORE_REVISION,
             BOOTVEC => s.bootvec,
             DMACTL => s.dma_control & !DMACTL_SCRUBBING,
             DMATRFBASE => s.dma_base,
@@ -684,19 +620,40 @@ impl Tsec {
             IMEMT => s.imem_tag,
             DMEMC => s.dmem_port,
             IMEMD | DMEMD => {
-                s.running_out("memory port read")?;
                 let (port, memory) = if offset == IMEMD {
                     (&mut s.imem_port, &s.imem)
                 } else {
                     (&mut s.dmem_port, &s.dmem)
                 };
                 let at = (*port & PORT_OFFSET) as usize;
-                let value = u32::from_le_bytes(memory[at..at + 4].try_into().unwrap());
+                let word = memory
+                    .get(at..at + 4)
+                    .ok_or_else(|| format!("memory port read at {at:#x}, past the memory"))?;
+                let secret = offset == IMEMD && s.tlb[at / IMEM_BLOCK].flags & TLB_SECRET != 0;
+                let value = if secret {
+                    SECRET_WORD
+                } else {
+                    u32::from_le_bytes(word.try_into().unwrap())
+                };
                 if *port & PORT_AINCR != 0 {
                     *port = step(*port);
                 }
                 value
             }
+            SERRSTAT => 0,
+            SCP_CTL1 => s.scp_control,
+            SCP_CTL_LOCK => s.scp_lock,
+            SCP_CTL_PKEY => s.scp_pkey,
+            SCP_RNG_STAT0 => u32::from(s.scp_control & SCP_CTL1_RNG_ENABLE != 0),
+            SCP_RND_CTL0 => s.random_control[0],
+            SCP_RND_CTL1 => s.random_control[1],
+            SCP_RND_CTL11 => s.random_control[2],
+            TFBIF_TRANSCFG => s.transcfg,
+            BAR0_CTL => s.bar0.control,
+            BAR0_ADDR => s.bar0.address,
+            BAR0_DATA => s.bar0.data,
+            BAR0_TIMEOUT => s.bar0.timeout,
+            TEGRA_CTL => s.tegra_control,
             _ => return Err(format!("unmodeled read of +{offset:#x}")),
         })
     }
@@ -736,9 +693,14 @@ impl Tsec {
             DMATRFFBOFFS => s.dma_external_offset = value,
             DMATRFCMD => self.transfer(s, value)?,
             IMEMC | DMEMC => {
-                if value & !PORT_MODELED != 0 {
+                let modeled = if offset == IMEMC {
+                    PORT_MODELED | PORT_SECRET
+                } else {
+                    PORT_MODELED
+                };
+                if value & !modeled != 0 {
                     return Err(format!(
-                        "memory port control {value:#x}: secure uploads are not modeled"
+                        "memory port control {value:#x}: those bits are not modeled"
                     ));
                 }
                 if offset == IMEMC {
@@ -749,21 +711,24 @@ impl Tsec {
             }
             IMEMT => s.imem_tag = value & IMEMT_TAG,
             IMEMD | DMEMD => {
-                s.running_out("memory port write")?;
                 let (port, memory) = if offset == IMEMD {
                     (&mut s.imem_port, &mut s.imem)
                 } else {
                     (&mut s.dmem_port, &mut s.dmem)
                 };
-                let at = (*port & PORT_OFFSET) as usize;
-                memory[at..at + 4].copy_from_slice(&value.to_le_bytes());
-                if *port & PORT_AINCW != 0 {
-                    *port = step(*port);
+                let control = *port;
+                let at = (control & PORT_OFFSET) as usize;
+                memory
+                    .get_mut(at..at + 4)
+                    .ok_or_else(|| format!("memory port write at {at:#x}, past the memory"))?
+                    .copy_from_slice(&value.to_le_bytes());
+                if control & PORT_AINCW != 0 {
+                    *port = step(control);
                 }
                 if offset == IMEMD {
-                    s.imem_loaded = s.imem_loaded.max(at as u32 + 4);
                     // The page takes its virtual index with its first
-                    // word and is usable with its last (`vm.rst`).
+                    // word and is usable, or secret, with its last
+                    // (`vm.rst`).
                     let entry = &mut s.tlb[at / IMEM_BLOCK];
                     match at % IMEM_BLOCK {
                         0 => {
@@ -772,42 +737,86 @@ impl Tsec {
                                 flags: TLB_BUSY,
                             }
                         }
+                        0xFC if control & PORT_SECRET != 0 => entry.flags = TLB_SECRET,
                         0xFC => entry.flags = TLB_USABLE,
                         _ => {}
                     }
                 }
             }
-            CPUCTL => {
-                if from_core {
-                    return Err("the processor's own write of CPUCTL".into());
+            CPUCTL if from_core => {
+                if value != 0 {
+                    return Err(format!("the processor's own write of {value:#x} to CPUCTL"));
                 }
+            }
+            CPUCTL => {
                 if value != CPUCTL_STARTCPU {
                     return Err(format!("CPUCTL {value:#x}: only STARTCPU alone is modeled"));
                 }
-                match s.cpu {
-                    Cpu::Halted => return Err("second start of the processor".into()),
-                    Cpu::Running | Cpu::Sleeping => {
-                        return Err("start of a processor that is running".into());
-                    }
-                    Cpu::Stopped | Cpu::Exited => {}
+                if matches!(s.cpu, Cpu::Running | Cpu::Sleeping) {
+                    return Err("start of a processor that is running".into());
                 }
-                if s.cpu == Cpu::Stopped && s.pinned() {
-                    self.run_firmware(s)?;
-                } else {
-                    let entry = s.bootvec;
-                    s.core.start(entry);
-                    s.cpu = Cpu::Running;
-                    s.waiting = false;
+                let entry = s.bootvec;
+                s.core.start(entry);
+                s.cpu = Cpu::Running;
+                s.waiting = false;
+            }
+            SCP_CTL1 => s.scp_control = value,
+            SCP_CTL_LOCK => s.scp_lock = value,
+            SCP_CTL_PKEY => {
+                s.scp_pkey = value;
+                if value & SCP_PKEY_REQUEST != 0 {
+                    s.scp_pkey |= SCP_PKEY_LOADED;
                 }
             }
+            SCP_RND_CTL0 => s.random_control[0] = value,
+            SCP_RND_CTL1 => s.random_control[1] = value,
+            SCP_RND_CTL11 => s.random_control[2] = value,
+            TFBIF_TRANSCFG => s.transcfg = value,
+            BAR0_ADDR => s.bar0.address = value,
+            BAR0_DATA => s.bar0.data = value,
+            BAR0_TIMEOUT => s.bar0.timeout = value,
+            BAR0_CTL => self.bar0(s, value)?,
+            TEGRA_CTL => s.tegra_control = value,
             _ => return Err(format!("unmodeled write of {value:#x} to +{offset:#x}")),
         }
         Ok(())
     }
 
+    /// A `BAR0_CTL` write: the access it starts, done on return.
+    fn bar0(&self, s: &mut State, control: u32) -> Result<(), String> {
+        if control & BAR0_INIT == 0 {
+            s.bar0.control = control;
+            return Ok(());
+        }
+        if control & BAR0_BYTE_MASK != BAR0_BYTE_MASK {
+            return Err(format!(
+                "BAR0 access {control:#x}: partial byte masks are not modeled"
+            ));
+        }
+        let soc = &self.wiring("BAR0 access")?.soc;
+        let address = s.bar0.address;
+        let done = match control & (BAR0_READ | BAR0_WRITE) {
+            BAR0_READ => {
+                let mut word = [0; 4];
+                soc.ahb_read(address, &mut word)
+                    .map(|()| s.bar0.data = u32::from_le_bytes(word))
+            }
+            BAR0_WRITE => soc.ahb_write(address, &s.bar0.data.to_le_bytes()),
+            _ => return Err(format!("BAR0 access {control:#x}: neither read nor write")),
+        };
+        let status = match done {
+            Ok(()) => 0,
+            Err(AhbFault::NoDevice) => BAR0_STATUS_ERROR,
+            Err(AhbFault::Refused(why)) => {
+                return Err(format!("BAR0 access at {address:#x}: {why}"));
+            }
+        };
+        s.bar0.control = control & !(BAR0_INIT | BAR0_STATUS) | status;
+        Ok(())
+    }
+
     /// A `DMATRFCMD` write: the transfer it describes, complete on return.
     fn transfer(&self, s: &mut State, command: u32) -> Result<(), String> {
-        s.running_out("DMA")?;
         if command & (DMATRFCMD_SEC | DMATRFCMD_CTXDMA) != 0 {
             return Err(format!(
                 "DMA command {command:#x}: secure and context DMA are not modeled"
@@ -820,14 +829,18 @@ impl Tsec {
         let local = s.dma_memory_offset as usize;
         let write = command & DMATRFCMD_WRITE != 0;
         if command & DMATRFCMD_IMEM != 0 {
-            if write || !local.is_multiple_of(IMEM_BLOCK) {
+            if write || !local.is_multiple_of(IMEM_BLOCK) || local + IMEM_BLOCK > IMEM_SIZE {
                 return Err(format!(
                     "code DMA command {command:#x} at IMEM {local:#x}: only block reads \
-                     are modeled"
+                     into the code memory are modeled"
                 ));
             }
-            self.dma_read(external, &mut s.imem[local..local + IMEM_BLOCK])?;
-            s.imem_loaded = s.imem_loaded.max((local + IMEM_BLOCK) as u32);
+            self.dma_read(
+                s.transcfg,
+                0,
+                external,
+                &mut s.imem[local..local + IMEM_BLOCK],
+            )?;
             // The page is mapped where the external offset says, and
             // complete.
             s.tlb[local / IMEM_BLOCK] = Tlb {
@@ -840,115 +853,22 @@ impl Tsec {
                 return Err(format!("data DMA command {command:#x}: size field {size}"));
             }
             let len = 4usize << size;
-            if !local.is_multiple_of(len) || local + len > MEMORY_SIZE {
+            if !local.is_multiple_of(len) || local + len > DMEM_SIZE {
                 return Err(format!("data DMA of {len:#x} bytes at DMEM {local:#x}"));
             }
             let span = local..local + len;
             if write {
-                self.dma_write(external, &s.dmem[span])?;
+                self.dma_write(s.transcfg, 0, external, &s.dmem[span])?;
             } else {
-                self.dma_read(external, &mut s.dmem[span])?;
+                self.dma_read(s.transcfg, 0, external, &mut s.dmem[span])?;
             }
         }
         s.dma_command = command & !(DMATRFCMD_FULL | DMATRFCMD_IDLE);
         Ok(())
     }
-
-    /// `STARTCPU` with the 23.5.0 firmware loaded ([`State::pinned`]): its
-    /// whole run, as the module describes it.
-    fn run_firmware(&self, s: &mut State) -> Result<(), String> {
-        let wiring = self.soc("firmware start")?;
-        let keys = wiring
-            .keys
-            .as_ref()
-            .map_err(|missing| format!("firmware start: the key set lacks {missing}"))?;
-        let soc = &*wiring.soc;
-        let word = |address: u32| -> Result<u32, String> {
-            let mut bytes = [0; 4];
-            soc.ahb_read(address, &mut bytes)
-                .ok_or_else(|| format!("firmware read of {address:#x} failed"))?;
-            Ok(u32::from_le_bytes(bytes))
-        };
-        let aperture = (
-            self.mc_register(MC_IRAM_BOM)?,
-            self.mc_register(MC_IRAM_TOM)?,
-        );
-        for (what, value, expected) in [
-            ("FUSE_SKU_INFO", word(FUSE_SKU_INFO)?, SKU_INFO),
-            ("CLK_SOURCE_TSEC", word(CLK_SOURCE_TSEC)?, TSEC_CLOCK_SOURCE),
-            ("HOST1X+0x3300 magic", word(HOST1X_MAGIC_AT)?, HOST1X_MAGIC),
-            ("MC_IRAM_BOM", aperture.0, IRAM_APERTURE.0),
-            ("MC_IRAM_TOM", aperture.1, IRAM_APERTURE.1),
-        ] {
-            if value != expected {
-                return Err(format!(
-                    "firmware check {what} = {value:#x}, {expected:#x} expected; its failure \
-                     path is not modeled"
-                ));
-            }
-        }
-        // `car_init`, as far as its effect is established (see the module).
-        soc.ahb_write(RST_DEV_L_SET, &CAR_INIT_RESETS.to_le_bytes())
-            .ok_or("car_init: asserting the SDMMC4 and USBD resets failed")?;
-        let size = word(PK11_BLOB)? as usize;
-        if size > PK11_MAX_SIZE || !size.is_multiple_of(16) {
-            return Err(format!("PK11 size {size:#x}"));
-        }
-        let mut blob = vec![0; PK11_DATA + size + 16];
-        soc.ahb_read(PK11_BLOB, &mut blob)
-            .ok_or_else(|| format!("firmware read of the PK11 blob at {PK11_BLOB:#x} failed"))?;
-        let (signed, mac) = blob.split_at(PK11_DATA + size);
-        if cmac(&keys.package1_mac_key, signed)[..] != *mac {
-            return Err("PK11 CMAC does not match under package1_mac_key_08".into());
-        }
-        let iv: Key = blob[PK11_IV..PK11_DATA].try_into().unwrap();
-        let mut plain = blob[PK11_DATA..PK11_DATA + size].to_vec();
-        cbc_decrypt(&keys.package1_key, &iv, &mut plain);
-        let header = PK11_BLOB + PK11_DATA as u32;
-        let entry = pk11_entry(&plain, u64::from(header))
-            .ok_or("decrypted PK11 fails package1ldr's header check")?;
-        let effect = |done: Option<()>, what: &str| done.ok_or_else(|| format!("{what} failed"));
-        effect(soc.ahb_write(header, &plain), "writing the PK11 plaintext")?;
-        effect(
-            soc.load_se_keyslot(TSEC_ROOT_KEY_SLOT, &keys.tsec_root_key, true),
-            "loading SE keyslot 0x0D",
-        )?;
-        effect(
-            soc.load_se_keyslot(TSEC_KEY_SLOT, &keys.tsec_key, false),
-            "loading SE keyslot 0x0C",
-        )?;
-        effect(
-            soc.ahb_write(EVP_COP_RESET_VECTOR, &entry.to_le_bytes()),
-            "writing EVP_COP_RESET_VECTOR",
-        )?;
-        s.mailbox[1] = BOOT_SUCCESS;
-        s.dmem.fill(0);
-        s.cpu = Cpu::Halted;
-        s.irq_status |= IRQ_HALT;
-        effect(soc.restart_bpmp(entry), "restarting the BPMP")
-    }
 }
 
 impl State {
-    /// Refuses `what` once the 23.5.0 firmware has been modeled away.
-    fn running_out(&self, what: &str) -> Result<(), String> {
-        match self.cpu {
-            Cpu::Halted => Err(format!(
-                "{what} after the firmware ran: what it left in its memories is not modeled"
-            )),
-            _ => Ok(()),
-        }
-    }
-
-    /// Whether what is loaded is the 23.5.0 firmware, started the way
-    /// package1ldr starts it: the one whose run is modeled by what it
-    /// leaves instead of executed.
-    fn pinned(&self) -> bool {
-        self.bootvec == 0
-            && self.imem_loaded == FIRMWARE_SIZE
-            && hex(&Sha256::digest(&self.imem[..FIRMWARE_SIZE as usize])) == FIRMWARE_SHA256
-    }
-
     /// Whether a pending, enabled interrupt line is routed to the
     /// processor's vector 0 and vector 1 (`IRQDEST`: bit n sends line n to
     /// the host, bit 16 + n picks the processor's second vector).
@@ -965,6 +885,15 @@ impl State {
             .iter()
             .enumerate()
             .filter(move |(_, entry)| entry.flags != 0 && entry.virt == virt)
+    }
+
+    /// The physical page of the one secret page mapped at `virt`.
+    fn secret_page(&self, virt: u16) -> Option<usize> {
+        let mut found = self
+            .mapped(virt)
+            .filter(|(_, entry)| entry.flags & TLB_SECRET != 0);
+        let (physical, _) = found.next()?;
+        found.next().is_none().then_some(physical)
     }
 }
 
@@ -990,6 +919,10 @@ impl CoreBus<'_> {
             return Err(format!("IO address {address:#x}"));
         }
         Ok(FALCON + u64::from(address >> 6 & !3))
+    }
+
+    fn secrets(&self) -> Result<&Secrets, String> {
+        Ok(&self.tsec.wiring("the crypto unit")?.secrets)
     }
 }
 
@@ -1076,53 +1009,135 @@ impl falcon::Bus for CoreBus<'_> {
     fn interrupts(&mut self) -> [bool; 2] {
         self.s.vectors()
     }
+
+    fn crypto(&mut self, command: falcon::Crypto) -> Result<(), String> {
+        match command {
+            falcon::Crypto::Override(value) => self.s.scp.set_redirect(value),
+            falcon::Crypto::Command(b2, b3) => {
+                let secrets = &self.tsec.wiring("the crypto unit")?.secrets;
+                self.s.scp.command(b2, b3, secrets)
+            }
+        }
+    }
+
+    fn crypto_special(&mut self, index: usize, value: Option<u32>) -> Result<u32, String> {
+        match (index, value) {
+            (0xA, None) => Ok(self.s.scp.cauth()),
+            (0xA, Some(value)) => {
+                self.s.scp.set_cauth(value);
+                Ok(value)
+            }
+            _ => Err(format!(
+                "crypto special register {index} ($cx) is not modelled"
+            )),
+        }
+    }
+
+    fn transfer(&mut self, transfer: falcon::Transfer) -> Result<(), String> {
+        self.wrote = true;
+        let local = transfer.local;
+        let at = (local & 0xFFFF) as usize;
+        let load = match transfer.kind {
+            falcon::TransferKind::Code => {
+                return Err(format!(
+                    "{transfer:x?}: the processor's code transfers are not modelled"
+                ));
+            }
+            falcon::TransferKind::Load => true,
+            falcon::TransferKind::Store => false,
+        };
+        let redirect = self.s.scp.redirect(local);
+        let len = match redirect {
+            Some(Redirect::Register(_)) => 16,
+            _ => {
+                let size = local >> 16 & 7;
+                if size > 6 {
+                    return Err(format!("{transfer:x?}: size field {size}"));
+                }
+                4usize << size
+            }
+        };
+        // A register's 16 bytes need only word alignment: SecureBoot keeps
+        // a 16-byte mask at DMEM 0x2104 and moves it through `$c5`
+        // (`SB@0xc36`). The bytes moved are the 16 at that address, the
+        // object the compiler laid out there \[assumption: not the
+        // aligned block around it\].
+        let align = match redirect {
+            Some(Redirect::Register(_)) => 4,
+            _ => len.min(16),
+        };
+        if !at.is_multiple_of(align) || at + len > DMEM_SIZE {
+            return Err(format!("{transfer:x?}: {len:#x} bytes at DMEM {at:#x}"));
+        }
+        let span = at..at + len;
+        match redirect {
+            Some(Redirect::Register(index)) => {
+                if load {
+                    let value = self.s.scp.register(index)?;
+                    self.s.dmem[span].copy_from_slice(&value);
+                } else {
+                    let value = self.s.dmem[span].try_into().unwrap();
+                    self.s.scp.set_register(index, value);
+                }
+            }
+            Some(Redirect::Stream) => {
+                if load {
+                    let data = self.s.scp.drain(len)?;
+                    self.s.dmem[span].copy_from_slice(&data);
+                } else {
+                    let secrets = &self.tsec.wiring("the crypto unit")?.secrets;
+                    let data = self.s.dmem[span].to_vec();
+                    self.s.scp.feed(&data, secrets)?;
+                }
+            }
+            None => {
+                let address = (u64::from(transfer.base) << 8) + u64::from(transfer.offset);
+                let port = transfer.targets >> 8 & 7;
+                let transcfg = self.s.transcfg;
+                if load {
+                    self.tsec
+                        .dma_read(transcfg, port, address, &mut self.s.dmem[span])?;
+                } else {
+                    self.tsec
+                        .dma_write(transcfg, port, address, &self.s.dmem[span])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self, _sub: u8) -> Result<(), String> {
+        // Every transfer is complete when issued; a wait still counts
+        // against `cxset`.
+        self.s.scp.redirect(0);
+        Ok(())
+    }
+
+    fn authenticate(&mut self, address: u32) -> Result<(), String> {
+        self.page = None;
+        let secrets = self.secrets()?.clone();
+        let s = &mut *self.s;
+        let cauth = s.scp.cauth();
+        let (start, count) = (cauth & 0xFF, cauth >> 24);
+        let physical: Vec<Option<usize>> = (start..start + count)
+            .map(|virt| s.secret_page(virt as u16))
+            .collect();
+        let mut chunks: Vec<Option<&mut [u8]>> = s.imem.chunks_mut(IMEM_BLOCK).map(Some).collect();
+        let mut pages: Vec<Option<&mut [u8]>> = physical
+            .iter()
+            .map(|page| page.and_then(|page| chunks[page].take()))
+            .collect();
+        s.scp.authenticate(address >> 8, &mut pages, &secrets)?;
+        for page in physical.into_iter().flatten() {
+            s.tlb[page].flags |= TLB_USABLE;
+        }
+        Ok(())
+    }
 }
 
 /// A memory port's control after one auto-increment.
 fn step(port: u32) -> u32 {
     port & !PORT_OFFSET | (port & PORT_OFFSET).wrapping_add(4) & PORT_OFFSET
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn cbc_decrypt(key: &Key, iv: &Key, data: &mut [u8]) {
-    let cipher = Aes128::new(key.into());
-    let mut chain = *iv;
-    for block in data.as_chunks_mut::<16>().0 {
-        let ciphertext = *block;
-        cipher.decrypt_block(block.into());
-        for (byte, previous) in block.iter_mut().zip(chain) {
-            *byte ^= previous;
-        }
-        chain = ciphertext;
-    }
-}
-
-/// The NX bootloader's entry in the PK11 plaintext `plain` placed at
-/// `header`, checked the way package1ldr's parser checks it (its
-/// `check_pk11`, text 0xA80): magic, section sizes within the blob, entry
-/// offsets within their sections, sizes adding up to the blob.
-fn pk11_entry(plain: &[u8], header: u64) -> Option<u32> {
-    let len = plain.len() as u64;
-    let field = |index: usize| {
-        let at = index * 4;
-        Some(u64::from(u32::from_le_bytes(
-            plain.get(at..at + 4)?.try_into().ok()?,
-        )))
-    };
-    let [warmboot, bootloader, entry, secmon, secmon_entry] =
-        [field(1)?, field(4)?, field(5)?, field(6)?, field(7)?];
-    let fits = plain.get(..4)? == b"PK11"
-        && warmboot < len
-        && bootloader < len
-        && entry < bootloader
-        && secmon < len
-        && secmon_entry < secmon
-        && (warmboot + bootloader + secmon + PK11_HEADER).next_multiple_of(16) == len;
-    fits.then(|| u32::try_from(header + PK11_HEADER + entry).ok())
-        .flatten()
 }
 
 impl MmioDevice for Tsec {
@@ -1149,7 +1164,7 @@ impl MmioDevice for Tsec {
     }
 }
 
-/// Saves the registers, both memories and whether the firmware has run.
+/// Saves the registers, both memories, the processor and the crypto unit.
 /// The wiring and the key set's values are the restoring machine's.
 impl Snapshot for Tsec {
     fn save(&self) -> Result<Vec<u8>, SnapshotError> {
@@ -1158,12 +1173,13 @@ impl Snapshot for Tsec {
 
     fn restore(&self, state: &[u8]) -> Result<(), SnapshotError> {
         let state: State = decode("TSEC", state)?;
-        if state.imem.len() != MEMORY_SIZE
-            || state.dmem.len() != MEMORY_SIZE
-            || state.tlb.len() != MEMORY_SIZE / IMEM_BLOCK
+        if state.imem.len() != IMEM_SIZE
+            || state.dmem.len() != DMEM_SIZE
+            || state.tlb.len() != IMEM_SIZE / IMEM_BLOCK
         {
             return Err(SnapshotError::Corrupt(format!(
-                "TSEC: memories of {:#x}/{:#x} bytes saved, {MEMORY_SIZE:#x} expected",
+                "TSEC: memories of {:#x}/{:#x} bytes saved, {IMEM_SIZE:#x}/{DMEM_SIZE:#x} \
+                 expected",
                 state.imem.len(),
                 state.dmem.len()
             )));
@@ -1174,387 +1190,4 @@ impl Snapshot for Tsec {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use super::*;
-    use crate::{boot::DramSize, memory::GuestRam, soc::mc::Mc};
-
-    const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../");
-    const PACKAGE1: &str =
-        "fw_dump/0100000000000819/da6ae627428f5fe36e26aafa833515a8/section0_romfs/nx/package1";
-    const IRAM: u32 = 0x4000_0000;
-    const IRAM_SIZE: usize = 0x4_0000;
-    const DRAM: u64 = 0x8000_0000;
-
-    /// IRAM, a few MMIO registers, the security engine's keyslots and the
-    /// BPMP's restart, as a machine provides them.
-    #[derive(Default)]
-    struct Soc {
-        iram: Mutex<Vec<u8>>,
-        mmio: Mutex<HashMap<u32, u32>>,
-        /// Key and whether the slot was made secure-only.
-        keyslots: Mutex<HashMap<usize, (Key, bool)>>,
-        restarted: Mutex<Option<u32>>,
-    }
-
-    impl Soc {
-        fn new() -> Arc<Self> {
-            let soc = Self::default();
-            *soc.iram.lock().unwrap() = vec![0; IRAM_SIZE];
-            Arc::new(soc)
-        }
-
-        fn iram(&self, address: u32, len: usize) -> Vec<u8> {
-            let at = (address - IRAM) as usize;
-            self.iram.lock().unwrap()[at..at + len].to_vec()
-        }
-    }
-
-    impl TsecSoc for Soc {
-        fn ahb_read(&self, address: u32, buffer: &mut [u8]) -> Option<()> {
-            if let Some(at) = address.checked_sub(IRAM).map(|at| at as usize)
-                && at + buffer.len() <= IRAM_SIZE
-            {
-                buffer.copy_from_slice(&self.iram.lock().unwrap()[at..at + buffer.len()]);
-                return Some(());
-            }
-            let value = *self.mmio.lock().unwrap().get(&address)?;
-            (buffer.len() == 4).then(|| buffer.copy_from_slice(&value.to_le_bytes()))
-        }
-
-        fn ahb_write(&self, address: u32, data: &[u8]) -> Option<()> {
-            if let Some(at) = address.checked_sub(IRAM).map(|at| at as usize)
-                && at + data.len() <= IRAM_SIZE
-            {
-                self.iram.lock().unwrap()[at..at + data.len()].copy_from_slice(data);
-                return Some(());
-            }
-            let value = u32::from_le_bytes(data.try_into().ok()?);
-            self.mmio.lock().unwrap().insert(address, value);
-            Some(())
-        }
-
-        fn load_se_keyslot(&self, slot: usize, key: &Key, secure_only: bool) -> Option<()> {
-            self.keyslots
-                .lock()
-                .unwrap()
-                .insert(slot, (*key, secure_only));
-            Some(())
-        }
-
-        fn restart_bpmp(&self, entry: u32) -> Option<()> {
-            *self.restarted.lock().unwrap() = Some(entry);
-            Some(())
-        }
-    }
-
-    struct Bench {
-        tsec: Tsec,
-        mc: Arc<Mc>,
-        ram: Arc<GuestRam>,
-        soc: Arc<Soc>,
-        notes: Arc<Notes>,
-    }
-
-    impl Bench {
-        /// The memory controller with package1ldr's IRAM aperture open.
-        fn new(keys: &KeySet) -> Self {
-            let mc = Arc::new(Mc::new(DramSize::Gb4));
-            mc.write(0, MC_IRAM_BOM, 4, 0x4000_0000).unwrap();
-            mc.write(0, MC_IRAM_TOM, 4, 0x8000_0000).unwrap();
-            let ram = Arc::new(GuestRam::new(DRAM, 0x4000).unwrap());
-            let notes: Arc<Notes> = Arc::default();
-            let tsec = Tsec::new(
-                DeviceMemory::new(&mc, &ram, SMMU_TSEC_ASID),
-                Arc::clone(&notes),
-            );
-            let soc = Soc::new();
-            tsec.connect(Arc::clone(&soc) as Arc<dyn TsecSoc>, keys);
-            Self {
-                tsec,
-                mc,
-                ram,
-                soc,
-                notes,
-            }
-        }
-
-        fn read(&self, offset: u64) -> Option<u32> {
-            self.tsec.read(0, offset, 4).map(|value| value as u32)
-        }
-
-        fn write(&self, offset: u64, value: u32) -> Option<()> {
-            self.tsec.write(0, offset, 4, value.into())
-        }
-
-        /// What package1ldr does from its DMA setup to the start
-        /// (`tsec_boot`, text 0xBB4), but the host1x magic, which is
-        /// host1x's register; returns the `CPUCTL` write's outcome.
-        fn boot_like_package1ldr(&self) -> Option<()> {
-            self.write(DMACTL, 0).unwrap();
-            self.write(IRQMSET, 0xFFF2).unwrap();
-            self.write(IRQDEST, 0xFFF0).unwrap();
-            self.write(ITFEN, 3).unwrap();
-            assert_ne!(self.read(DMATRFCMD).unwrap() & DMATRFCMD_IDLE, 0);
-            self.write(DMATRFBASE, 0x4001_0E00 >> 8).unwrap();
-            for offset in (0..FIRMWARE_SIZE).step_by(0x100) {
-                self.write(DMATRFMOFFS, offset).unwrap();
-                self.write(DMATRFFBOFFS, offset).unwrap();
-                self.write(DMATRFCMD, 0x10).unwrap();
-                assert_ne!(self.read(DMATRFCMD).unwrap() & DMATRFCMD_IDLE, 0);
-            }
-            self.write(MAILBOX1, 0).unwrap();
-            self.write(MAILBOX0, 1).unwrap();
-            self.write(BOOTVEC, 0).unwrap();
-            self.write(CPUCTL, CPUCTL_STARTCPU)
-        }
-    }
-
-    fn sha256(bytes: &[u8]) -> String {
-        hex(&Sha256::digest(bytes))
-    }
-
-    #[test]
-    fn host_interface_registers_behave_as_documented() {
-        let bench = Bench::new(&KeySet::default());
-        // Interrupts: set/clear pairs over status and mask.
-        bench.write(IRQSSET, 0x11).unwrap();
-        bench.write(IRQSCLR, 0x01).unwrap();
-        assert_eq!(bench.read(IRQSTAT), Some(0x10));
-        bench.write(IRQMSET, 0xFFF2).unwrap();
-        bench.write(IRQMCLR, 0x2).unwrap();
-        assert_eq!(bench.read(IRQMASK), Some(0xFFF0));
-        bench.write(IRQDEST, 0xFFF0).unwrap();
-        assert_eq!(bench.read(IRQDEST), Some(0xFFF0));
-        // Mailboxes and plain registers hold what is written.
-        bench.write(MAILBOX0, 1).unwrap();
-        bench.write(MAILBOX1, 0xdead_beef).unwrap();
-        assert_eq!(bench.read(MAILBOX0), Some(1));
-        assert_eq!(bench.read(MAILBOX1), Some(0xdead_beef));
-        bench.write(ITFEN, 3).unwrap();
-        assert_eq!(bench.read(ITFEN), Some(3));
-        // Scrubbing is over, the processor idle and stopped, the DMA idle.
-        bench.write(DMACTL, 0x6).unwrap();
-        assert_eq!(bench.read(DMACTL), Some(0));
-        assert_eq!(bench.read(IDLESTATE), Some(0));
-        assert_eq!(bench.read(CPUCTL), Some(0));
-        assert_eq!(bench.read(DMATRFCMD), Some(DMATRFCMD_IDLE));
-        // Programmed I/O with auto-increment, both memories.
-        bench.write(IMEMC, PORT_AINCW | 0x100).unwrap();
-        bench.write(IMEMT, 1).unwrap();
-        bench.write(IMEMD, 0x1122_3344).unwrap();
-        bench.write(IMEMD, 0x5566_7788).unwrap();
-        assert_eq!(bench.read(IMEMC), Some(PORT_AINCW | 0x108));
-        bench.write(IMEMC, PORT_AINCR | 0x104).unwrap();
-        assert_eq!(bench.read(IMEMD), Some(0x5566_7788));
-        assert_eq!(bench.read(IMEMC), Some(PORT_AINCR | 0x108));
-        assert_eq!(bench.read(IMEMT), Some(1));
-        bench.write(DMEMC, PORT_AINCW).unwrap();
-        bench.write(DMEMD, 7).unwrap();
-        bench.write(DMEMC, 0).unwrap();
-        assert_eq!(bench.read(DMEMD), Some(7));
-        // Secure uploads, unknown registers and widths are refused.
-        assert_eq!(bench.write(IMEMC, 1 << 28), None);
-        // HWCFG: 0x100 pages of code and of data.
-        assert_eq!(bench.read(0x1108), Some(0x100 | 0x100 << 9));
-        assert_eq!(bench.read(0x0000), None); // THI
-        assert_eq!(bench.tsec.read(0, MAILBOX0, 1), None);
-        assert!(
-            bench
-                .notes
-                .take()
-                .iter()
-                .all(|note| note.starts_with("TSEC: "))
-        );
-        // Any CPUCTL value but STARTCPU is refused.
-        assert_eq!(bench.write(CPUCTL, 3), None);
-        assert_eq!(bench.read(CPUCTL), Some(0));
-    }
-
-    #[test]
-    fn dma_moves_blocks_through_the_memory_controller() {
-        let bench = Bench::new(&KeySet::default());
-        // Code from IRAM through the aperture: one 256-byte block, whatever
-        // the size field.
-        let pattern: Vec<u8> = (0..=255).collect();
-        bench.soc.ahb_write(0x4001_0E00, &pattern).unwrap();
-        bench.write(DMATRFBASE, 0x4001_0E00 >> 8).unwrap();
-        bench.write(DMATRFMOFFS, 0x200).unwrap();
-        bench.write(DMATRFFBOFFS, 0).unwrap();
-        bench.write(DMATRFCMD, 0x10).unwrap();
-        assert_eq!(bench.read(DMATRFCMD), Some(0x10 | DMATRFCMD_IDLE));
-        bench.write(IMEMC, PORT_AINCR | 0x2FC).unwrap();
-        assert_eq!(bench.read(IMEMD), Some(0xFFFE_FDFC));
-        assert_eq!(bench.read(IMEMD), Some(0)); // past the block
-        // Data from DRAM, 16 bytes (size field 2), and back out.
-        bench.ram.write(DRAM + 0x40, &[0xA5; 16]).unwrap();
-        bench.write(DMATRFBASE, (DRAM >> 8) as u32).unwrap();
-        bench.write(DMATRFMOFFS, 0x10).unwrap();
-        bench.write(DMATRFFBOFFS, 0x40).unwrap();
-        bench.write(DMATRFCMD, 2 << 8).unwrap();
-        bench.write(DMEMC, 0x1C).unwrap();
-        assert_eq!(bench.read(DMEMD), Some(0xA5A5_A5A5));
-        bench.write(DMATRFFBOFFS, 0x80).unwrap();
-        bench.write(DMATRFCMD, DMATRFCMD_WRITE | 2 << 8).unwrap();
-        let mut out = [0; 16];
-        bench.ram.read(DRAM + 0x80, &mut out).unwrap();
-        assert_eq!(out, [0xA5; 16]);
-        // Outside DRAM and the aperture, through the SMMU, unaligned,
-        // secure or context DMA: refused.
-        bench.write(DMATRFBASE, 0x10).unwrap();
-        assert_eq!(bench.write(DMATRFCMD, 0x10), None);
-        bench.write(DMATRFBASE, 0x4001_0E00 >> 8).unwrap();
-        bench.write(DMATRFMOFFS, 0x80).unwrap();
-        assert_eq!(bench.write(DMATRFCMD, 0x10), None);
-        bench.write(DMATRFMOFFS, 0).unwrap();
-        assert_eq!(bench.write(DMATRFCMD, 0x10 | 1 << 2), None);
-        assert_eq!(bench.write(DMATRFCMD, 0x10 | 1 << 12), None);
-        bench.mc.write(0, SMMU_TSEC_ASID, 4, 0x8000_0001).unwrap();
-        assert_eq!(bench.write(DMATRFCMD, 0x10), None);
-        bench.mc.write(0, SMMU_TSEC_ASID, 4, 0).unwrap();
-        // With the aperture closed IRAM is out of reach.
-        bench.mc.write(0, MC_IRAM_TOM, 4, 0).unwrap();
-        assert_eq!(bench.write(DMATRFCMD, 0x10), None);
-        assert!(!bench.notes.take().is_empty());
-    }
-
-    /// package1 of 23.5.0 in IRAM where the boot ROM puts it, with the
-    /// registers the firmware checks as package1ldr leaves them.
-    fn bench_with_package1() -> (Bench, Vec<u8>, KeySet) {
-        let package1 = std::fs::read(format!("{ROOT}{PACKAGE1}"))
-            .expect("required package1 extraction in fw_dump");
-        let keys = KeySet::load(std::path::Path::new(&format!("{ROOT}prod_newer.keys")))
-            .expect("required key file");
-        let bench = Bench::new(&keys);
-        bench.soc.ahb_write(0x4001_0000, &package1).unwrap();
-        for (address, value) in [
-            (FUSE_SKU_INFO, SKU_INFO),
-            (CLK_SOURCE_TSEC, TSEC_CLOCK_SOURCE),
-            (HOST1X_MAGIC_AT, HOST1X_MAGIC),
-        ] {
-            bench.soc.mmio.lock().unwrap().insert(address, value);
-        }
-        (bench, package1, keys)
-    }
-
-    #[test]
-    fn the_23_5_0_firmware_leaves_what_secure_boot_leaves() {
-        let (bench, package1, keys) = bench_with_package1();
-        let ciphertext = bench.soc.iram(0x4001_7000, 0x20);
-        bench.boot_like_package1ldr().unwrap();
-        assert!(bench.notes.take().is_empty());
-        // The firmware halted with its success value.
-        assert_eq!(bench.read(CPUCTL), Some(CPUCTL_HALTED));
-        assert_eq!(bench.read(MAILBOX1), Some(BOOT_SUCCESS));
-        assert_ne!(bench.read(IRQSTAT).unwrap() & IRQ_HALT, 0);
-        // PK11 decrypted in place: its sections hash to the prefixes
-        // package1's plaintext header carries (+4 secure monitor, +8 NX
-        // bootloader).
-        let header = bench.soc.iram(0x4001_7000, 0x20);
-        assert_ne!(header, ciphertext);
-        assert_eq!(&header[..4], b"PK11");
-        let bootloader = sha256(&bench.soc.iram(0x4001_7020, 0x18FE0));
-        let secmon = sha256(&bench.soc.iram(0x4003_0000, 0xE000));
-        assert_eq!(bootloader[..8], hex(&package1[8..12]));
-        assert_eq!(secmon[..8], hex(&package1[4..8]));
-        // The BPMP restarts at the NX bootloader's entry.
-        let entry = 0x4002_E104;
-        assert_eq!(*bench.soc.restarted.lock().unwrap(), Some(entry));
-        assert_eq!(
-            bench.soc.mmio.lock().unwrap().get(&EVP_COP_RESET_VECTOR),
-            Some(&entry)
-        );
-        // Keyslots 0x0C and 0x0D hold the key set's values (digests only);
-        // only 0x0D is secure-only.
-        let keyslots = bench.soc.keyslots.lock().unwrap();
-        assert_eq!(keyslots.len(), 2);
-        let (tsec_key, tsec_key_secure) = &keyslots[&TSEC_KEY_SLOT];
-        assert_eq!(sha256(tsec_key), sha256(keys.tsec_key().unwrap()));
-        assert!(!tsec_key_secure);
-        let (root_key, root_key_secure) = &keyslots[&TSEC_ROOT_KEY_SLOT];
-        assert_eq!(sha256(root_key), sha256(keys.tsec_root_key(2).unwrap()));
-        assert!(root_key_secure);
-        drop(keyslots);
-        // Nothing more is modeled: no second start, no memory access.
-        assert_eq!(bench.write(CPUCTL, CPUCTL_STARTCPU), None);
-        assert_eq!(bench.write(DMATRFCMD, 0x10), None);
-        assert_eq!(bench.read(IMEMD), None);
-        // The state survives a snapshot.
-        let saved = bench.tsec.save().unwrap();
-        let other = Bench::new(&keys);
-        other.tsec.restore(&saved).unwrap();
-        assert_eq!(other.read(CPUCTL), Some(CPUCTL_HALTED));
-        assert_eq!(other.read(MAILBOX1), Some(BOOT_SUCCESS));
-        assert_eq!(other.read(IRQMASK), Some(0xFFF2));
-    }
-
-    /// A firmware that is not the modeled one runs: it answers in a
-    /// mailbox, waits there for the host, and stops when told.
-    #[test]
-    fn another_firmware_runs_on_the_processor() {
-        let bench = Bench::new(&KeySet::default());
-        let program = [
-            0x49, 0x00, 0x11, // mov $r9 0x1100 (MAILBOX1)
-            0xCF, 0x98, 0x00, // iord $r8 I[$r9]
-            0x90, 0x88, 0x01, // add b32 $r8 $r8 1
-            0xF6, 0x98, 0x00, // iowr I[$r9] $r8
-            0x49, 0x00, 0x10, // mov $r9 0x1000 (MAILBOX0)
-            0xCF, 0x98, 0x00, // iord $r8 I[$r9]
-            0xB0, 0x86, 0x55, // cmp b32 $r8 0x55
-            0xF4, 0x1B, 0xFA, // bra ne -6
-            0xF8, 0x02, // exit
-        ];
-        let mut page = [0u8; IMEM_BLOCK];
-        page[..program.len()].copy_from_slice(&program);
-        // The page is uploaded at physical 0x200 and mapped at virtual 0.
-        bench.write(IMEMC, PORT_AINCW | 0x200).unwrap();
-        bench.write(IMEMT, 0).unwrap();
-        for word in page.as_chunks::<4>().0 {
-            bench.write(IMEMD, u32::from_le_bytes(*word)).unwrap();
-        }
-        bench.write(MAILBOX1, 0x10).unwrap();
-        bench.write(BOOTVEC, 0).unwrap();
-        bench.write(CPUCTL, CPUCTL_STARTCPU).unwrap();
-        assert_eq!(bench.read(MAILBOX1), Some(0x11));
-        assert_eq!(bench.read(CPUCTL), Some(0), "it waits for the host");
-        assert_eq!(bench.read(IDLESTATE), Some(1));
-        assert_eq!(bench.write(CPUCTL, CPUCTL_STARTCPU), None, "it is running");
-        bench.write(MAILBOX0, 0x55).unwrap();
-        assert_eq!(bench.read(CPUCTL), Some(CPUCTL_HALTED));
-        assert_eq!(bench.read(IRQSTAT).unwrap() & IRQ_HALT, IRQ_HALT);
-        // Started again, it runs again from the boot vector.
-        bench.write(CPUCTL, CPUCTL_STARTCPU).unwrap();
-        assert_eq!(bench.read(MAILBOX1), Some(0x12));
-        assert_eq!(bench.read(CPUCTL), Some(CPUCTL_HALTED));
-        // Nothing of the modeled firmware happened.
-        assert!(bench.soc.keyslots.lock().unwrap().is_empty());
-        assert_eq!(*bench.soc.restarted.lock().unwrap(), None);
-        // Where nothing is mapped the processor traps, with no handler
-        // twice, and stops.
-        bench.write(BOOTVEC, 0x4000).unwrap();
-        bench.write(CPUCTL, CPUCTL_STARTCPU).unwrap();
-        assert_eq!(bench.read(CPUCTL), Some(CPUCTL_HALTED));
-    }
-
-    #[test]
-    fn a_failed_firmware_check_or_missing_keys_refuse_the_start() {
-        let (bench, _, _) = bench_with_package1();
-        bench.soc.mmio.lock().unwrap().insert(HOST1X_MAGIC_AT, 0);
-        assert_eq!(bench.boot_like_package1ldr(), None);
-        assert!(bench.notes.take().iter().any(|note| note.contains("magic")));
-        assert!(bench.soc.keyslots.lock().unwrap().is_empty());
-
-        let package1 = std::fs::read(format!("{ROOT}{PACKAGE1}"))
-            .expect("required package1 extraction in fw_dump");
-        let bench = Bench::new(&KeySet::default());
-        bench.soc.ahb_write(0x4001_0000, &package1).unwrap();
-        assert_eq!(bench.boot_like_package1ldr(), None);
-        let notes = bench.notes.take();
-        assert!(
-            notes.iter().any(|note| note
-                .contains("tsec_key, tsec_root_key_02, package1_key_08, package1_mac_key_08")),
-            "{notes:?}"
-        );
-    }
-}
+mod tests;

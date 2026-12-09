@@ -66,6 +66,7 @@ pub mod sdmmc;
 pub mod se;
 pub mod serial;
 pub mod soctherm;
+pub mod sor1;
 pub mod spi;
 pub mod sysctr0;
 pub mod tmp451;
@@ -468,12 +469,8 @@ pub struct BootSignals {
     /// `clock.h`) set.
     pub cop_held: AtomicBool,
     /// The BPMP's reset was released since the run loop last looked: it
-    /// starts again at `EVP_COP_RESET_VECTOR`, or at [`Self::restart_at`]
-    /// if that is set.
+    /// starts again at `EVP_COP_RESET_VECTOR`.
     pub cop_restarted: AtomicBool,
-    /// Where a restart the TSEC asks for begins
-    /// ([`tsec::TsecSoc::restart_bpmp`]).
-    pub restart_at: Mutex<Option<u32>>,
 }
 
 /// `RST_DEVICES_L` bit 1: the BPMP ("COP").
@@ -682,6 +679,7 @@ impl Soc {
         let tsec = Arc::new(tsec::Tsec::new(
             DeviceMemory::new(&mc, ram, tsec::SMMU_TSEC_ASID),
             Arc::clone(&notes),
+            params.rng_seed,
         ));
         bus.map("TSEC", tsec::BASE, tsec::SIZE, Box::new(Arc::clone(&tsec)));
         let gpio = Gpio::with_interrupts(GPIO_INPUTS, gpio::INTIDS.map(|intid| line(gic, intid)));
@@ -836,6 +834,12 @@ impl Soc {
             dpaux::BASE,
             dpaux::SIZE,
             Box::new(Dpaux::default()),
+        );
+        bus.map(
+            "SOR1",
+            sor1::BASE,
+            sor1::SIZE,
+            Box::new(sor1::Sor1::default()),
         );
         let serial = |peer: Box<dyn serial::Peer>, intid| {
             Arc::new(serial::Serial::new(

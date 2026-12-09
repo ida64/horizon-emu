@@ -37,16 +37,20 @@
 //! table prints it, and no flag changes: nothing after one of them in
 //! that code reads a flag.
 //!
+//! The crypto coprocessor and the secure modes (`cxset`, the coprocessor
+//! commands, `$cx` and `$cauth`, entering a secret page), the transfers
+//! the processor starts (`xcld`, `xdld`, `xdst`, the two waits and
+//! `xdfence`) are the engine's: the core decodes them and hands them to
+//! its [`Bus`], whose default refuses them, as an engine without them
+//! would have to. `iords` and `iowrs` (`iord`/`iowr` subopcodes `e`/`1`)
+//! are the same IO accesses to the core \[assumption: what differs is the
+//! secure privilege of the access, which the engine's registers, not the
+//! core, would check\].
+//!
 //! Refused ([`Step::Refused`]), so that the engine stops with a note
 //! rather than run on with something a Falcon would not have done:
 //!
-//! * the crypto coprocessor and everything of the secure modes (`ccmd`,
-//!   `cxset`, the indirect crypto commands, `$cx` and `$cauth`, a jump
-//!   into a secret page): they work with secrets inside the chip;
-//! * transfers started by the processor (`xcld`, `xdld`, `xdst`, the two
-//!   waits and `xdfence`);
-//! * `iords`, whose difference from `iord` the documentation does not
-//!   give;
+//! * the indirect crypto commands (`f2 xc`);
 //! * a write of `$pc`, any special register the table does not name, and
 //!   an opcode the disassembler's table has no entry for (whether a
 //!   version 5 core traps on each of those is not established);
@@ -122,6 +126,75 @@ pub trait Bus {
     /// Whether a pending, enabled interrupt line is routed to vector 0 and
     /// to vector 1.
     fn interrupts(&mut self) -> [bool; 2];
+    /// A command of the engine's crypto coprocessor.
+    fn crypto(&mut self, command: Crypto) -> Result<(), String> {
+        Err(format!(
+            "crypto coprocessor {command:x?}: this engine has none"
+        ))
+    }
+    /// A read (`value` `None`) or write of the crypto special registers:
+    /// 9 `$cx`, 10 `$cauth`.
+    fn crypto_special(&mut self, index: usize, value: Option<u32>) -> Result<u32, String> {
+        let _ = value;
+        Err(format!(
+            "special register {index}: this engine has no crypto coprocessor"
+        ))
+    }
+    /// A transfer the processor starts.
+    fn transfer(&mut self, transfer: Transfer) -> Result<(), String> {
+        Err(format!(
+            "{transfer:x?}: this engine's processor starts no transfers"
+        ))
+    }
+    /// `xdwait` (3), `xdfence` (6) or `xcwait` (7).
+    fn wait(&mut self, sub: u8) -> Result<(), String> {
+        Err(format!(
+            "wait f8 {sub:x}: this engine's processor starts no transfers"
+        ))
+    }
+    /// Authenticates the secret code region whose page holds `address`,
+    /// as the hidden secure boot ROM does on entering it; `Err` if that
+    /// fails or is not modelled.
+    fn authenticate(&mut self, address: u32) -> Result<(), String> {
+        Err(format!(
+            "execution enters the secret code page at {address:#x}: this engine has no \
+             authenticated modes"
+        ))
+    }
+}
+
+/// A crypto coprocessor instruction, its bytes undecoded: the engine
+/// knows its coprocessor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Crypto {
+    /// `cxset` (`f4 3c imm`): which of the next transfers go to the
+    /// coprocessor instead of external memory.
+    Override(u8),
+    /// A coprocessor command (`f5 3c b2 b3`): its two operand bytes.
+    Command(u8, u8),
+}
+
+/// What a transfer instruction moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferKind {
+    /// `xcld`: external memory into code memory.
+    Code,
+    /// `xdld`: external memory into data memory.
+    Load,
+    /// `xdst`: data memory out to external memory.
+    Store,
+}
+
+/// A transfer the processor starts (`xfer.rst`): `$xdbase` (or
+/// `$xcbase`) and the first operand give the external address, the second
+/// the local address with the size in bits 18:16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transfer {
+    pub kind: TransferKind,
+    pub base: u32,
+    pub offset: u32,
+    pub local: u32,
+    pub targets: u32,
 }
 
 /// What one [`Falcon::step`] did.
@@ -336,15 +409,23 @@ impl Falcon {
     }
 
     fn fetch(&self, bus: &mut dyn Bus, offset: u32) -> Done<u8> {
-        match bus.fetch(self.pc.wrapping_add(offset)) {
+        let address = self.pc.wrapping_add(offset);
+        let mut fetch = bus.fetch(address);
+        if fetch == Fetch::Secret {
+            // Entering a secret page: the engine authenticates it first
+            // (the hidden secure boot ROM), and on success it can be run.
+            bus.authenticate(address).map_err(Stop::Refused)?;
+            fetch = bus.fetch(address);
+        }
+        match fetch {
             Fetch::Byte(byte) => Ok(byte),
             Fetch::NoHit => Err(Stop::Trap(TRAP_NO_HIT)),
             Fetch::MultiHit => Err(Stop::Trap(TRAP_MULTI_HIT)),
             Fetch::Busy => Err(Stop::Stalled),
-            Fetch::Secret => refuse(
-                "execution enters a secret code page: the authenticated modes work with \
-                 secrets inside the chip",
-            ),
+            Fetch::Secret => refuse(format!(
+                "the secret page at {address:#x} is still not executable after its \
+                 authentication"
+            )),
         }
     }
 
@@ -551,7 +632,7 @@ impl Falcon {
         }
     }
 
-    fn special(&self, index: usize) -> Done<u32> {
+    fn special(&self, bus: &mut dyn Bus, index: usize) -> Done<u32> {
         Ok(match index {
             0 => self.iv0,
             1 => self.iv1,
@@ -563,12 +644,12 @@ impl Falcon {
             8 => self.flags,
             0xB => self.xtargets,
             0xC => self.tstatus,
-            9 | 0xA => return refuse("read of a crypto special register ($cx, $cauth)"),
+            9 | 0xA => bus.crypto_special(index, None).map_err(Stop::Refused)?,
             _ => return refuse(format!("read of special register {index}")),
         })
     }
 
-    fn set_special(&mut self, bus: &dyn Bus, index: usize, value: u32) -> Done {
+    fn set_special(&mut self, bus: &mut dyn Bus, index: usize, value: u32) -> Done {
         match index {
             0 => self.iv0 = value,
             1 => self.iv1 = value,
@@ -580,7 +661,10 @@ impl Falcon {
             0xB => self.xtargets = value,
             0xC => self.tstatus = value,
             5 => return refuse("write of $pc"),
-            9 | 0xA => return refuse("write of a crypto special register ($cx, $cauth)"),
+            9 | 0xA => {
+                bus.crypto_special(index, Some(value))
+                    .map_err(Stop::Refused)?;
+            }
             _ => return refuse(format!("write of special register {index}")),
         }
         Ok(())
@@ -830,8 +914,7 @@ impl Falcon {
                     let raw = bytes[2] | if wide { bytes[3] << 8 } else { 0 };
                     let source = self.r[hi];
                     match sub {
-                        0xE => return refuse("iords: its difference from iord is not documented"),
-                        0xF if !wide => {
+                        0xE | 0xF if !wide => {
                             self.r[lo] = bus
                                 .io_read(source.wrapping_add(raw * 4))
                                 .map_err(Stop::Refused)?;
@@ -924,7 +1007,12 @@ impl Falcon {
                         0x31..=0x33 if !wide => {
                             self.flags = Self::bit(sub - 0x31 + 9, self.flags, raw);
                         }
-                        0x3C => return refuse("crypto coprocessor command"),
+                        0x3C if !wide => bus
+                            .crypto(Crypto::Override(raw as u8))
+                            .map_err(Stop::Refused)?,
+                        0x3C => bus
+                            .crypto(Crypto::Command(bytes[2] as u8, bytes[3] as u8))
+                            .map_err(Stop::Refused)?,
                         _ => return unknown("f4/f5 operation"),
                     }
                 }
@@ -949,7 +1037,9 @@ impl Falcon {
                             self.pc = self.pc.wrapping_add(2);
                             return Ok(Step::Exit);
                         }
-                        3 | 6 | 7 => return refuse("wait for a transfer the processor started"),
+                        sub @ (3 | 6 | 7) => {
+                            bus.wait(sub as u8).map_err(Stop::Refused)?;
+                        }
                         8..=0xB => {
                             // The return is to the instruction after.
                             self.pc = self.pc.wrapping_add(2);
@@ -990,7 +1080,25 @@ impl Falcon {
                         0 | 1 => bus
                             .io_write(self.r[hi], self.r[lo])
                             .map_err(Stop::Refused)?,
-                        4..=6 => return refuse("transfer started by the processor"),
+                        sub @ 4..=6 => {
+                            let kind = match sub {
+                                4 => TransferKind::Code,
+                                5 => TransferKind::Load,
+                                _ => TransferKind::Store,
+                            };
+                            bus.transfer(Transfer {
+                                kind,
+                                base: if kind == TransferKind::Code {
+                                    self.xcbase
+                                } else {
+                                    self.xdbase
+                                },
+                                offset: self.r[hi],
+                                local: self.r[lo],
+                                targets: self.xtargets,
+                            })
+                            .map_err(Stop::Refused)?;
+                        }
                         8 => {
                             let bit = self.r[lo] & 0x1F;
                             self.flags = self.flags & !(1 << bit) | (self.r[hi] & 1) << bit;
@@ -1047,7 +1155,7 @@ impl Falcon {
                     need!(3);
                     match bytes[2] & 0xF {
                         0 => self.set_special(bus, lo, self.r[hi])?,
-                        1 => self.r[lo] = self.special(hi)?,
+                        1 => self.r[lo] = self.special(bus, hi)?,
                         2 => self.r[lo] = bus.tlb(TlbCommand::Physical(self.r[hi] & 0xFF_FFFF)),
                         3 => self.r[lo] = bus.tlb(TlbCommand::Virtual(self.r[hi] & 0xFF_FFFF)),
                         0xC => {
@@ -1065,8 +1173,7 @@ impl Falcon {
                     let third = (bytes[2] >> 4) as usize;
                     let (a, b) = (self.r[hi], self.r[lo]);
                     self.r[third] = match bytes[2] & 0xF {
-                        0xE => return refuse("iords: its difference from iord is not documented"),
-                        0xF => bus
+                        0xE | 0xF => bus
                             .io_read(a.wrapping_add(b.wrapping_mul(4)))
                             .map_err(Stop::Refused)?,
                         sub @ (0..=8 | 0xC | 0xD) => self.unsized_op(sub, a, b)?,

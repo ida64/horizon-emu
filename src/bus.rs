@@ -13,11 +13,21 @@ use crate::{
 /// [`crate::machine::BPMP_CORE`], is Secure without it.
 pub const SECURE: usize = 1 << 8;
 
+/// The master index of the TSEC's accesses to devices (through its DMA
+/// and its BAR0): Non-secure. The security engine is what tells: the
+/// TSEC's SecureBoot installs key slot 13, clears the slot's per-key bit,
+/// then writes its access register and random words over its key; the NX
+/// bootloader after it requires every permission of the slot still there
+/// and the secure monitor uses the key, so those last writes must not
+/// land, which they do not if the slot is now the secure world's alone
+/// and the TSEC is not of it \[inference\] (see [`crate::soc::se`]).
+pub const TSEC: usize = CORE_COUNT + 1;
+
 /// The core index a master index stands for, and whether the access is
 /// Secure.
 pub fn master(index: usize) -> (usize, bool) {
     let core = index & !SECURE;
-    (core, index & SECURE != 0 || core >= CORE_COUNT)
+    (core, index & SECURE != 0 || core == CORE_COUNT)
 }
 
 /// A memory-mapped device. Accesses arrive from the core threads, so devices
