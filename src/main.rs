@@ -39,8 +39,9 @@ use horizon_emu::{
     maxwell, nand, net, sdcard,
     secmon::{self, SmcEffect},
     soc::{
-        Panel, bcm4356::Bcm4356Wifi, dc::Frame, emmc::EmmcImages, irom::RomImage, joycon::Button,
-        max77620::PowerDown, medium::ImageFile, sdcard::SdCardImage, wifi_ap::AccessPoint,
+        Panel, bcm4356::Bcm4356Wifi, dc::Frame, emmc::EmmcImages, gamecard, irom::RomImage,
+        joycon::Button, max77620::PowerDown, medium::ImageFile, sdcard::SdCardImage,
+        wifi_ap::AccessPoint,
     },
     svc,
     symbols::SymbolTable,
@@ -61,11 +62,13 @@ usage: horizon-emu info <kernel.elf>
                    [--boot0 <new file> --boot1 <new file>]]]
        horizon-emu install-boot <image file> --keys FILE --firmware DIR
                    --boot0 FILE --boot1 FILE
-       horizon-emu patch-prodinfo <image file> --keys FILE [--wlan-mac MAC]
+       horizon-emu patch-prodinfo <image file> --keys FILE
+                   [--wlan-mac MAC | --game-card-key]
        horizon-emu format-sd <new image file> --size SIZE [--add HOST=CARD ...]
        horizon-emu download-firmware <dir> --keys FILE --prodinfo FILE
                    [--version VERSION] [--jobs N] [--switch2]
        horizon-emu install-nsp <image file> --keys FILE <nsp> ...
+       horizon-emu sign-gamecard <image> <new image> --keys FILE
 
 <kernel.elf> is the package2 kernel wrapped as an ELF (see pkg2elf.py).
 boot runs until a core needs something that is not emulated, the kernel
@@ -113,7 +116,11 @@ entries in the eleven-entry form the NX bootloader accepts; partition
 contents untouched) and into the boot partition images FILE (made
 if missing). patch-prodinfo gives the calibration data of an image
 formatted before it had one that made-up TLS client identity, and
-changes nothing else; with --wlan-mac it gives the console that WLAN MAC
+changes nothing else; with --game-card-key it gives the console a
+made-up game card key pair instead (the key FS talks to the game card
+controller with, and its certificate; format-emmc installs one when the
+key file names gc_rsa_kekek_source and gc_rsa_kek_source); with
+--wlan-mac it gives the console that WLAN MAC
 address instead (another console, for a second emulator on the same
 --air), and changes nothing else. format-sd creates a
 microSD card image for --sd (a sparse file) of SIZE bytes (suffix K, M or
@@ -150,6 +157,14 @@ checked first: hashes against the content meta, a ticket for every
 title key. A ticket whose signature Nintendo did not make (one an
 NSP's packer converted) is stored as it is; ES then refuses its title
 key at launch unless the machine runs with --accept-forged-tickets.
+
+sign-gamecard writes a copy of a game card image (an XCI, or one after a
+0x1000-byte key area) that mounts through the research chain of
+--gamecard-research: a key area with the initial data (made if the
+image has none), the header's initial data hash to match, a card
+certificate from the chain's card CA and the header signed by the
+chain's header CA (see horizon_emu::soc::gamecard::research). Nothing a
+console of Nintendo's accepts.
 
 restore builds the machine a snapshot was taken of (see the control
 socket's save_state) and goes on from where it was: the same kernel, keys,
@@ -347,6 +362,20 @@ options:
                       forged signature (an NSP's) can launch its title;
                       ImportTicket still checks. One line reports it. Only
                       ES 23.5.0 is patched; the eMMC image is not changed
+  --gamecard FILE     a game card in the slot: a dump of its ROM (an XCI),
+                      after a 0x1000-byte key area if it has its initial
+                      data, which FS checks. Needs the slot's controller
+                      chip (horizon_emu::soc::gamecard), which is fitted when
+                      the key file has the chip's identity
+                      (lotus_asic_certificate, lotus_asic_rsa_private_exponent)
+                      and the link keys (gc_*), or with
+  --gamecard-research the research chain's chip instead
+                      (gamecard_research_seed), with FS's three game card
+                      trust anchors (lotus_ca_pubk, xci_cert_pubk,
+                      xci_header_pubk in the key file) replaced in DRAM by
+                      the chain's once FS is loaded; one line reports it.
+                      Images signed by sign-gamecard mount; nothing of
+                      Nintendo's does. The eMMC image is not changed
 
 tracing and debugging (output on stderr; WHERE is a kernel image address
 as 0x..., a function name from --symbols, or @0x... for a virtual address
@@ -464,6 +493,9 @@ fn run(arguments: &[String]) -> Result<(), String> {
     if command == "install-nsp" {
         return install_nsp(path, flags).map_err(|error| format!("{path}: {error}"));
     }
+    if command == "sign-gamecard" {
+        return sign_gamecard(path, flags).map_err(|error| format!("{path}: {error}"));
+    }
     if command == "download-firmware" {
         return download_firmware(path, flags).map_err(|error| format!("{path}: {error}"));
     }
@@ -507,6 +539,8 @@ const MACHINE_FLAGS: &[(&str, bool)] = &[
     ("--hbl", true),
     ("--homebrew-app", true),
     ("--pro-controller", true),
+    ("--gamecard", true),
+    ("--gamecard-research", false),
 ];
 
 /// Machine flags naming host files that are read when the machine is
@@ -519,6 +553,7 @@ const FILE_FLAGS: &[&str] = &[
     "--hbl",
     "--homebrew-app",
     "--pro-controller",
+    "--gamecard",
 ];
 
 /// Storage image flags: a snapshot holds a copy of each image, under the
@@ -740,6 +775,12 @@ fn format_emmc(path: &str, flags: &[String]) -> Result<(), String> {
     nand::format_filesystems(&image, &keys).map_err(|error| error.to_string())?;
     nand::calibration::install(&image, &keys, &nand::calibration::Identity::VIRTUAL_CONSOLE)
         .map_err(|error| error.to_string())?;
+    let game_card = keys.game_card();
+    if game_card.rsa_kekek_source.is_some() && game_card.rsa_kek_source.is_some() {
+        nand::calibration::install_game_card_identity(&image, &keys)
+            .map_err(|error| error.to_string())?;
+        println!("made-up game card identity installed");
+    }
     if let Some(firmware) = firmware {
         let installed =
             nand::install_firmware(&image, &keys, firmware).map_err(|error| error.to_string())?;
@@ -832,8 +873,11 @@ fn install_boot_images(
 }
 
 fn patch_prodinfo(path: &str, flags: &[String]) -> Result<(), String> {
-    let (keys, wlan_mac) = match flags {
-        [flag, keys] if flag == "--keys" => (keys, None),
+    let (keys, wlan_mac, game_card) = match flags {
+        [flag, keys] if flag == "--keys" => (keys, None, false),
+        [flag, keys, game_card] if flag == "--keys" && game_card == "--game-card-key" => {
+            (keys, None, true)
+        }
         [flag, keys, mac_flag, mac] if flag == "--keys" && mac_flag == "--wlan-mac" => {
             let bytes: Vec<u8> = mac
                 .split(':')
@@ -842,7 +886,7 @@ fn patch_prodinfo(path: &str, flags: &[String]) -> Result<(), String> {
             let mac: [u8; 6] = bytes
                 .try_into()
                 .map_err(|_| format!("--wlan-mac {mac}: not XX:XX:XX:XX:XX:XX"))?;
-            (keys, Some(mac))
+            (keys, Some(mac), false)
         }
         _ => return Err(usage()),
     };
@@ -858,9 +902,52 @@ fn patch_prodinfo(path: &str, flags: &[String]) -> Result<(), String> {
         println!("WLAN MAC address {}", flags[3]);
         return Ok(());
     }
+    if game_card {
+        let device_id = nand::calibration::install_game_card_identity(&image, &keys)
+            .map_err(|error| error.to_string())?;
+        println!("console {device_id:016X}: made-up game card identity installed");
+        return Ok(());
+    }
     let device_id = nand::calibration::install_ssl_identity(&image, &keys)
         .map_err(|error| error.to_string())?;
     println!("console {device_id:016X}: made-up TLS client identity installed");
+    Ok(())
+}
+
+fn sign_gamecard(path: &str, flags: &[String]) -> Result<(), String> {
+    let [target, flag, keys] = flags else {
+        return Err(usage());
+    };
+    if flag != "--keys" {
+        return Err(usage());
+    }
+    let keys = KeySet::load(Path::new(keys)).map_err(|error| error.to_string())?;
+    let seed = keys
+        .game_card()
+        .research_seed
+        .ok_or("gamecard_research_seed is not in the key file")?;
+    let chain = gamecard::research::ResearchChain::derive(&seed);
+    let signed = chain
+        .sign_image(Path::new(path), Path::new(target))
+        .map_err(|error| error.to_string())?;
+    let package: String = signed
+        .package_id
+        .iter()
+        .rev()
+        .map(|byte| format!("{byte:02X}"))
+        .collect();
+    println!(
+        "{target}: package {package}, {}, {}, card certificate and header signed by the \
+         research chain",
+        match signed.had_key_area {
+            true => "its key area kept",
+            false => "a key area added",
+        },
+        match signed.had_initial_data {
+            true => "its initial data kept",
+            false => "initial data made",
+        },
+    );
     Ok(())
 }
 
@@ -1123,6 +1210,7 @@ fn boot(
     let (mut trace_ipc, mut trace_times, mut verbose) = (false, false, false);
     let (mut survey, mut list_threads) = (false, false);
     let mut accept_forged_tickets = false;
+    let (mut game_card, mut gamecard_research) = (None::<&String>, false);
     let mut bpmp_trace = 0;
     let mut crash_dump = None::<PathBuf>;
     let (mut log_lines, mut log_file) = (false, None::<PathBuf>);
@@ -1309,6 +1397,8 @@ fn boot(
             "--verbose" => verbose = true,
             "--list-threads" => list_threads = true,
             "--accept-forged-tickets" => accept_forged_tickets = true,
+            "--gamecard" => game_card = Some(value()?),
+            "--gamecard-research" => gamecard_research = true,
             "--crash-dump" => crash_dump = Some(PathBuf::from(value()?)),
             "--log" => log_lines = true,
             "--log-file" => log_file = Some(PathBuf::from(value()?)),
@@ -1399,6 +1489,17 @@ fn boot(
     if amiibo_writable && amiibo.is_none() {
         return Err("--amiibo-writable needs --amiibo".into());
     }
+    let chip = gamecard::Identity::from_keys(keys.game_card(), gamecard_research)?.map(Arc::new);
+    if chip.is_none() && game_card.is_some() {
+        return Err(
+            "--gamecard needs the slot's controller chip: lotus_asic_certificate and \
+             lotus_asic_rsa_private_exponent in the key file, or --gamecard-research"
+                .into(),
+        );
+    }
+    let game_card_anchors = gamecard_research
+        .then(|| research_anchors(keys.game_card()))
+        .transpose()?;
     let (mut first_image, kernel) = match kernel {
         Some((image, path)) => {
             let path = std::path::absolute(path).map_err(|error| error.to_string())?;
@@ -1531,12 +1632,28 @@ fn boot(
                 println!("{line}");
             }
         }
+        let slot = chip
+            .as_ref()
+            .map(|identity| {
+                let card = game_card
+                    .map(|path| {
+                        gamecard::card::Card::open(Path::new(path))
+                            .map_err(|error| format!("--gamecard {path}: {error}"))
+                    })
+                    .transpose()?;
+                Ok::<_, String>(gamecard::Slot {
+                    identity: Arc::clone(identity),
+                    card,
+                })
+            })
+            .transpose()?;
         let machine = Machine::new(
             firmware,
             &params,
             keys.clone(),
             emmc,
             sd_card,
+            slot,
             Box::new(io::stderr()),
         )
         .map_err(|error| error.to_string())?;
@@ -1692,6 +1809,7 @@ fn boot(
         steps_after_breakpoint,
         list_threads,
         accept_forged_tickets,
+        game_card_anchors,
         trace: &trace,
     };
     // What the screen was last said to show: panel awake, backlight lit.
@@ -2130,6 +2248,40 @@ fn parse_press(press: &str) -> Result<[(Duration, Input); 2], String> {
         .ok_or_else(|| format!("--press {press}: not SECONDS:BUTTON[:HOLD_MS]"))
 }
 
+/// FS's three game card trust anchors, from the key file, each with what
+/// replaces it under `--gamecard-research`.
+fn research_anchors(
+    keys: &horizon_emu::keys::GameCardKeys,
+) -> Result<[machine::Anchor; 3], String> {
+    let seed = keys
+        .research_seed
+        .ok_or("--gamecard-research needs gamecard_research_seed in the key file")?;
+    let chain = gamecard::research::ResearchChain::derive(&seed);
+    let [lotus_ca, card_ca, header_ca] = chain.moduli();
+    let nintendo = |modulus: Option<[u8; 0x100]>, name: &str| {
+        modulus.ok_or_else(|| {
+            format!("--gamecard-research needs {name} in the key file, to find it in FS")
+        })
+    };
+    Ok([
+        machine::Anchor {
+            name: "chip CA",
+            nintendo: nintendo(keys.lotus_ca_modulus, "lotus_ca_pubk")?,
+            research: lotus_ca,
+        },
+        machine::Anchor {
+            name: "card certificate CA",
+            nintendo: nintendo(keys.card_ca_modulus, "xci_cert_pubk")?,
+            research: card_ca,
+        },
+        machine::Anchor {
+            name: "card header CA",
+            nintendo: nintendo(keys.header_ca_modulus, "xci_header_pubk")?,
+            research: header_ca,
+        },
+    ])
+}
+
 /// A kernel image address given as `0x…` or as a function name, or a
 /// virtual address given as `@0x…`.
 fn locate_place(place: &str, symbols: &SymbolTable) -> Result<Place, String> {
@@ -2544,6 +2696,7 @@ fn write_event(out: &mut impl Write, event: TraceEvent, tracing: &Tracing) -> io
             }
         ),
         TraceEvent::ForgedTickets(outcome) => writeln!(out, "{outcome}"),
+        TraceEvent::GameCardAnchors(outcome) => writeln!(out, "{outcome}"),
         TraceEvent::SecureAccess {
             core,
             block,

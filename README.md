@@ -12,7 +12,7 @@ Horizon Emu runs the unmodified Horizon kernel at EL1 and its processes at EL0 o
 - **Boot:** HLE boot ROM or a real ROM dump on the BPMP; the console's own secure monitor on an EL3 interpreter, cold boot and sleep/wake
 - **GPU:** GM20B front end and Maxwell B engines; shaders translated to Metal, with a software rasterizer fallback
 - **Media:** H.264 decode/encode through VideoToolbox, Opus audio
-- **Storage:** eMMC, microSD, NCA/NSP/RomFS/FAT/saves
+- **Storage:** eMMC, microSD, NCA/NSP/RomFS/FAT/saves; the game card slot's controller chip and a card in it
 - **Network:** emulated WiFi with DHCP, DNS and NAT to the host; port forwarding; local wireless between emulators
 - **Input:** Joy-Con, Pro Controller, touch, host gamepads, amiibo
 - **Tooling:** snapshots, a JSON control socket, input scripts, tracing, crash dumps
@@ -52,7 +52,7 @@ horizon-emu power-on --keys prod.keys --emmc emmc.img \
 
 ## Usage
 
-Commands: `boot`, `power-on`, `restore`, `info`, `format-emmc`, `install-boot`, `patch-prodinfo`, `format-sd`, `download-firmware`, `install-nsp`. Run `horizon-emu` with no arguments for the full list of options.
+Commands: `boot`, `power-on`, `restore`, `info`, `format-emmc`, `install-boot`, `patch-prodinfo`, `format-sd`, `download-firmware`, `install-nsp`, `sign-gamecard`. Run `horizon-emu` with no arguments for the full list of options.
 
 | Option | Does |
 | --- | --- |
@@ -60,6 +60,7 @@ Commands: `boot`, `power-on`, `restore`, `info`, `format-emmc`, `install-boot`, 
 | `--renderer metal\|software` | Pick the 3D renderer (Metal by default) |
 | `--wifi-ssid NAME` | Put an access point with internet access in range |
 | `--joycons` / `--pro-controller` / `--amiibo` | Attach controllers and NFC tags |
+| `--gamecard FILE` / `--gamecard-research` | Put a card image in the game card slot; run the slot's chip with a research trust chain that `sign-gamecard` signs images for |
 | `--homebrew NRO` | Run homebrew through hbloader |
 | `--verbose`, `--trace-svc`, `--trace-ipc` | Trace the boot, supervisor calls and IPC |
 | `--list-threads`, `--crash-dump DIR` | Inspect guest threads and crashes |

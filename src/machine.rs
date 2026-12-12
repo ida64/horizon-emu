@@ -3,6 +3,7 @@
 
 mod bpmp;
 mod es_patch;
+mod gamecard_patch;
 mod snapshot;
 mod threads;
 
@@ -11,6 +12,7 @@ pub use self::bpmp::{
     WarmStart, apply_rom_bits, run, warm_start,
 };
 pub use self::es_patch::ForgedTickets;
+pub use self::gamecard_patch::{Anchor, AnchorsReplaced};
 pub use self::snapshot::SaveReport;
 pub use self::threads::{GuestThread, KernelObject, ThreadCall, ThreadState};
 
@@ -357,6 +359,11 @@ pub struct RunOptions<'a> {
     /// a patch of its code in DRAM once it is loaded (see [`es_patch`]);
     /// reported as [`TraceEvent::ForgedTickets`].
     pub accept_forged_tickets: bool,
+    /// With `--gamecard-research`: FS's game card trust anchors and the
+    /// research chain's replacements, put in place in DRAM once FS is
+    /// there (see [`gamecard_patch`]); reported as
+    /// [`TraceEvent::GameCardAnchors`].
+    pub game_card_anchors: Option<[Anchor; 3]>,
     /// Receives the reports, on the thread of the core they concern.
     pub trace: &'a (dyn Fn(TraceEvent<'_>) + Sync),
 }
@@ -451,6 +458,8 @@ pub enum TraceEvent<'a> {
     FullSpeed { launcher_ended: bool },
     /// What [`RunOptions::accept_forged_tickets`] did to ES.
     ForgedTickets(ForgedTickets),
+    /// What [`RunOptions::game_card_anchors`] did to FS.
+    GameCardAnchors(AnchorsReplaced),
     /// A survey answered a device access that nothing models.
     Unmodeled {
         core: usize,
@@ -845,16 +854,17 @@ impl Machine {
     /// bootloader's entry, DRAM empty; its run starts the BPMP, and each
     /// CPU-cluster core starts when it is released from reset, into the
     /// secure monitor's own code ([`crate::el3`]). `emmc` holds the
-    /// contents of the eMMC module, if one is fitted, and `sd_card` those
-    /// of the microSD
-    /// card, if one is in the slot. `uart_output` receives what the guest
-    /// sends to UART-A.
+    /// contents of the eMMC module, if one is fitted, `sd_card` those of
+    /// the microSD card, if one is in the slot, and `game_card` is the game
+    /// card slot's controller chip and card, if the chip is fitted.
+    /// `uart_output` receives what the guest sends to UART-A.
     pub fn new(
         firmware: Firmware,
         params: &BootParams,
         keys: KeySet,
         emmc: Option<EmmcImages>,
         sd_card: Option<SdCardImage>,
+        game_card: Option<crate::soc::gamecard::Slot>,
         uart_output: Box<dyn io::Write + Send>,
     ) -> Result<Self, MachineError> {
         let size =
@@ -911,6 +921,7 @@ impl Machine {
             &clock,
             emmc,
             sd_card,
+            game_card,
             power_on
                 .as_ref()
                 .map_or(crate::soc::Start::Kernel, PowerOn::soc_start),
@@ -1106,6 +1117,9 @@ impl Machine {
             }
             if options.accept_forged_tickets {
                 scope.spawn(|| session.accept_forged_tickets());
+            }
+            if let Some(anchors) = &options.game_card_anchors {
+                scope.spawn(|| session.replace_game_card_anchors(anchors));
             }
             match self.restored.lock().unwrap().take() {
                 // A restored machine's guest time stood still since the
