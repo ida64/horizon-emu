@@ -40,6 +40,7 @@ pub mod bpmp;
 pub mod bus;
 pub mod cdn;
 pub mod clock;
+pub mod der;
 pub mod el3;
 pub mod falcon;
 pub mod gic;

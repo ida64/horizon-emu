@@ -64,15 +64,17 @@
 //!   that does not exist: the certificate is signed with its own key.
 
 use rand_chacha::{ChaCha20Rng, rand_core::SeedableRng};
-use rsa::{
-    BigUint, Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey,
-    pkcs8::DecodePublicKey,
-    traits::{PrivateKeyParts, PublicKeyParts},
-};
+use rsa::{BigUint, RsaPrivateKey, RsaPublicKey, pkcs8::DecodePublicKey, traits::PublicKeyParts};
 use sha2::{Digest, Sha256};
 
 use super::super::NandError;
 use crate::{
+    der::{
+        BASIC_CONSTRAINTS, CLIENT_AUTH, COMMON_NAME, EXTENDED_KEY_USAGE, KEY_USAGE, ORGANIZATION,
+        ORGANIZATIONAL_UNIT, SHA256_WITH_RSA, algorithm, element, extension, integer, name, oid,
+        private_exponent_2048, rsa_public_key_info, sequence, signed_certificate,
+        subject_public_key_info,
+    },
     keys::{Key, KeySet},
     secmon::crypto::{self, CryptoError, SEAL_DECRYPT_DEVICE_UNIQUE_DATA},
 };
@@ -90,33 +92,6 @@ const KEY_GENERATION: u32 = 0;
 const PUBLIC_EXPONENT: u32 = 65537;
 /// What the seed is derived from besides the device ID.
 const SEED_LABEL: &[u8] = b"horizon-emu stand-in TLS client identity\0";
-
-/// The `DigestInfo` of a SHA-256 digest without the digest (RFC 8017,
-/// section 9.2, note 1), which PKCS #1 v1.5 signatures carry.
-const SHA256_DIGEST_INFO: [u8; 19] = [
-    0x30, 0x31, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
-    0x00, 0x04, 0x20,
-];
-
-// Object identifiers, DER contents.
-/// 1.2.840.113549.1.1.11, `sha256WithRSAEncryption`.
-const SHA256_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B];
-/// 1.2.840.113549.1.1.1, `rsaEncryption`.
-const RSA_ENCRYPTION: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
-/// 2.5.4.3, `commonName`.
-const COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
-/// 2.5.4.10, `organizationName`.
-const ORGANIZATION: &[u8] = &[0x55, 0x04, 0x0A];
-/// 2.5.4.11, `organizationalUnitName`.
-const ORGANIZATIONAL_UNIT: &[u8] = &[0x55, 0x04, 0x0B];
-/// 2.5.29.19, `basicConstraints`.
-const BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13];
-/// 2.5.29.15, `keyUsage`.
-const KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x0F];
-/// 2.5.29.37, `extKeyUsage`.
-const EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x25];
-/// 1.3.6.1.5.5.7.3.2, `id-kp-clientAuth`.
-const CLIENT_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
 
 const ISSUER_ORGANIZATION: &str = "horizon-emu";
 const ISSUER_COMMON_NAME: &str = "horizon-emu test CA";
@@ -187,7 +162,7 @@ impl SslIdentity {
 
     /// Big-endian, as `ssl` reads it.
     fn private_exponent(&self) -> [u8; MODULUS_SIZE] {
-        unsigned(self.key.d())
+        private_exponent_2048(&self.key)
     }
 }
 
@@ -270,47 +245,6 @@ pub fn private_key(
     ))
 }
 
-/// One DER element off the front of `data`: its tag, the whole element,
-/// its content, and what follows it.
-fn der_element(data: &[u8]) -> Option<(u8, &[u8], &[u8], &[u8])> {
-    let (&tag, rest) = data.split_first()?;
-    let (&first, rest) = rest.split_first()?;
-    let (len, rest) = if first < 0x80 {
-        (usize::from(first), rest)
-    } else {
-        let count = usize::from(first & 0x7F);
-        if count > size_of::<usize>() {
-            return None;
-        }
-        let (digits, rest) = rest.split_at_checked(count)?;
-        let len = digits
-            .iter()
-            .fold(0, |len, &digit| len << 8 | usize::from(digit));
-        (len, rest)
-    };
-    let (content, after) = rest.split_at_checked(len)?;
-    let whole = &data[..data.len() - after.len()];
-    Some((tag, whole, content, after))
-}
-
-/// The `SubjectPublicKeyInfo` element of an X.509 certificate (RFC 5280,
-/// section 4.1): the seventh field of the `TBSCertificate`, or the sixth
-/// when the version, `[0]`, is left out.
-fn subject_public_key_info(certificate: &[u8]) -> Option<&[u8]> {
-    let (_, _, certificate, _) = der_element(certificate)?;
-    let (_, _, mut fields, _) = der_element(certificate)?;
-    let (tag, _, _, rest) = der_element(fields)?;
-    if tag == 0xA0 {
-        fields = rest;
-    }
-    // Serial number, signature algorithm, issuer, validity, subject.
-    for _ in 0..5 {
-        fields = der_element(fields)?.3;
-    }
-    let (tag, info, _, _) = der_element(fields)?;
-    (tag == 0x30).then_some(info)
-}
-
 /// Sixteen bytes for `purpose` that follow from `seed`.
 fn derive(seed: &[u8; 32], purpose: &[u8]) -> [u8; 16] {
     let hash = Sha256::new()
@@ -320,92 +254,13 @@ fn derive(seed: &[u8; 32], purpose: &[u8]) -> [u8; 16] {
     hash[..16].try_into().expect("sixteen bytes")
 }
 
-/// `value` as [`MODULUS_SIZE`] big-endian bytes.
-fn unsigned(value: &BigUint) -> [u8; MODULUS_SIZE] {
-    let bytes = value.to_bytes_be();
-    let mut padded = [0; MODULUS_SIZE];
-    padded[MODULUS_SIZE - bytes.len()..].copy_from_slice(&bytes);
-    padded
-}
-
-/// A DER element: `tag`, the definite length of `content`, `content`.
-fn element(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut encoded = vec![tag];
-    let len = content.len();
-    if len < 0x80 {
-        encoded.push(len as u8);
-    } else {
-        let digits = len.to_be_bytes();
-        let significant = &digits[digits.iter().position(|&byte| byte != 0).unwrap()..];
-        encoded.push(0x80 | significant.len() as u8);
-        encoded.extend_from_slice(significant);
-    }
-    encoded.extend_from_slice(content);
-    encoded
-}
-
-fn sequence(parts: &[Vec<u8>]) -> Vec<u8> {
-    element(0x30, &parts.concat())
-}
-
-/// A non-negative INTEGER from its big-endian bytes.
-fn integer(bytes: &[u8]) -> Vec<u8> {
-    let first = bytes.iter().position(|&byte| byte != 0);
-    let mut content = first.map_or(vec![0], |first| bytes[first..].to_vec());
-    if content[0] & 0x80 != 0 {
-        content.insert(0, 0);
-    }
-    element(0x02, &content)
-}
-
-fn oid(encoded: &[u8]) -> Vec<u8> {
-    element(0x06, encoded)
-}
-
-/// A BIT STRING of whole bytes.
-fn bits(bytes: &[u8]) -> Vec<u8> {
-    element(0x03, &[&[0], bytes].concat())
-}
-
-/// An `AlgorithmIdentifier` with NULL parameters.
-fn algorithm(identifier: &[u8]) -> Vec<u8> {
-    sequence(&[oid(identifier), element(0x05, &[])])
-}
-
-/// A `Name` of one attribute per relative name, each a UTF8String.
-fn name(attributes: &[(&[u8], &str)]) -> Vec<u8> {
-    let relative_names: Vec<Vec<u8>> = attributes
-        .iter()
-        .map(|&(kind, value)| {
-            element(
-                0x31,
-                &sequence(&[oid(kind), element(0x0C, value.as_bytes())]),
-            )
-        })
-        .collect();
-    sequence(&relative_names)
-}
-
-fn extension(identifier: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
-    let mut parts = vec![oid(identifier)];
-    if critical {
-        parts.push(element(0x01, &[0xFF]));
-    }
-    parts.push(element(0x04, value));
-    sequence(&parts)
-}
-
 /// The certificate of `key` for the console `device_id` names (see the
 /// module documentation).
 fn certificate(key: &RsaPrivateKey, device_id: u64, serial_seed: &[u8; 16]) -> Vec<u8> {
     // Positive, eight bytes long.
     let mut serial = serial_seed[..8].to_vec();
     serial[0] = serial[0] & 0x7F | 0x40;
-    let public_key = sequence(&[
-        integer(&key.n().to_bytes_be()),
-        integer(&key.e().to_bytes_be()),
-    ]);
-    let subject_public_key_info = sequence(&[algorithm(RSA_ENCRYPTION), bits(&public_key)]);
+    let subject_public_key_info = rsa_public_key_info(key.n(), key.e());
     let device = format!("{device_id:016X}");
     let extensions = [
         // Not a CA.
@@ -435,18 +290,7 @@ fn certificate(key: &RsaPrivateKey, device_id: u64, serial_seed: &[u8; 16]) -> V
         subject_public_key_info,
         element(0xA3, &sequence(&extensions)),
     ]);
-    let signature = key
-        .sign(sha256_pkcs1v15(), &Sha256::digest(&tbs))
-        .expect("a 2048-bit key signs a SHA-256 digest");
-    sequence(&[tbs, algorithm(SHA256_WITH_RSA), bits(&signature)])
-}
-
-/// RSASSA-PKCS1-v1_5 with SHA-256.
-fn sha256_pkcs1v15() -> Pkcs1v15Sign {
-    Pkcs1v15Sign {
-        hash_len: Some(32),
-        prefix: SHA256_DIGEST_INFO.into(),
-    }
+    signed_certificate(tbs, key)
 }
 
 #[cfg(test)]
@@ -456,7 +300,10 @@ pub(super) mod tests {
     use rsa::{RsaPublicKey, pkcs8::DecodePublicKey};
 
     use super::*;
+    use rsa::traits::PrivateKeyParts;
+
     use crate::{
+        der::sha256_pkcs1v15,
         keys::Key,
         secmon::crypto::{Crypto, kek_option},
     };
@@ -618,14 +465,5 @@ pub(super) mod tests {
             identity().wrapped_key(&keys, DEVICE_ID),
             Err(NandError::SslKey(what)) if what.starts_with("ssl_rsa_kek_source")
         ));
-    }
-
-    #[test]
-    fn der_lengths_take_the_long_form_from_128_bytes() {
-        assert_eq!(element(4, &[7; 0x7F])[..2], [4, 0x7F]);
-        assert_eq!(element(4, &[7; 0x80])[..3], [4, 0x81, 0x80]);
-        assert_eq!(element(4, &[7; 0x123])[..4], [4, 0x82, 0x01, 0x23]);
-        assert_eq!(integer(&[0, 0, 0x80]), [2, 2, 0, 0x80]);
-        assert_eq!(integer(&[0, 0]), [2, 1, 0]);
     }
 }
