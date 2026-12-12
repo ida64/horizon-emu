@@ -108,8 +108,10 @@
 //!   physical DRAM) in a machine that runs the boot chain, the engine's
 //!   SMMU client ([`DeviceMemory`]) in one started at the kernel.
 //! * An operation finishes as it starts: `SE_STATUS` reads idle and
-//!   `SE_INT_STATUS` has `OP_DONE` (bit 4) set at once; `SE_INT_STATUS` and
-//!   `SE_ERR_STATUS` clear by writing ones. No error is ever raised:
+//!   `SE_INT_STATUS` has `OP_DONE` (bit 4) set at once, with `IN_DONE`
+//!   (bit 1) if it read an input list and `OUT_DONE` (bit 3) if it wrote
+//!   an output list; `SE_INT_STATUS` and `SE_ERR_STATUS` clear by writing
+//!   ones. No error is ever raised:
 //!   whatever would end in one is refused instead.
 //! * `SE_SECURITY`: the hard and per-key settings (bits 0, 2) can only be
 //!   cleared (made secure) and the engine disable bit (1) only set, as the
@@ -368,6 +370,10 @@ const OP_RESTART_OUT: u32 = 2;
 const OP_CTX_SAVE: u32 = 3;
 const OP_RESTART_IN: u32 = 4;
 
+/// `SE_INT_STATUS`: the input list has been read (`IN_DONE`), the output
+/// list written (`OUT_DONE`), the operation is over (`OP_DONE`).
+const INT_IN_DONE: u32 = 1 << 1;
+const INT_OUT_DONE: u32 = 1 << 3;
 const INT_OP_DONE: u32 = 1 << 4;
 
 /// `SE_CONFIG` fields: destination (bits 4:2), decryption algorithm
@@ -1258,10 +1264,18 @@ impl State {
             // Nothing is ever in flight to abort.
             OP_ABORT => return Ok(None),
             OP_START => {
+                let lists = self.lists();
                 self.start(memory)?;
+                self.int_status |= lists;
                 None
             }
-            OP_CTX_SAVE => self.context_save(memory)?,
+            OP_CTX_SAVE => {
+                let srk = self.context_save(memory)?;
+                if srk.is_none() {
+                    self.int_status |= INT_OUT_DONE;
+                }
+                srk
+            }
             OP_RESTART_OUT | OP_RESTART_IN => {
                 return Err(format!("SE_OPERATION {value}: restarts are not modelled"));
             }
@@ -1269,6 +1283,28 @@ impl State {
         };
         self.int_status |= INT_OP_DONE;
         Ok(srk)
+    }
+
+    /// The list status bits of the operation `SE_CONFIG` describes, set as
+    /// it finishes: `IN_DONE` unless it draws random numbers, which reads no
+    /// input, and `OUT_DONE` if its destination is memory. The secure
+    /// monitor of the 2026-09-30 package1 waits for `IN_DONE` after
+    /// starting an RSA exponentiation (TZRAM `0x1F0142D30`: `LDR W8, [X0,
+    /// #0x10]`, `TBZ W8, #1`) before it reads the result.
+    fn lists(&self) -> u32 {
+        let destination = self.config >> 2 & 0x7;
+        let encryption = self.config >> 12 & 0xF;
+        let input = if encryption == ALG_RNG {
+            0
+        } else {
+            INT_IN_DONE
+        };
+        let output = if destination == DST_MEMORY {
+            INT_OUT_DONE
+        } else {
+            0
+        };
+        input | output
     }
 
     /// One context save operation (see the module's "Context save"): the
@@ -2652,6 +2688,40 @@ mod tests {
         bench.write(RSA_EXP_SIZE, RSA_WORDS as u32);
         assert_eq!(bench.se.write(0, OPERATION, 4, OP_START.into()), None);
         assert!(bench.notes.take()[0].contains("modulus is zero"));
+    }
+
+    /// What `SE_INT_STATUS` says once `OPERATION` starts the configured
+    /// operation.
+    fn status_after_start(bench: &Bench) -> u32 {
+        bench.write(INT_STATUS, bench.read(INT_STATUS));
+        bench.write(OPERATION, OP_START);
+        bench.read(INT_STATUS)
+    }
+
+    #[test]
+    fn operations_report_the_lists_they_read_and_wrote() {
+        let bench = Bench::new();
+        // An exponentiation into the RSA output registers reads its input
+        // list and writes no output list: the secure monitor waits for
+        // IN_DONE before it reads the registers.
+        rsa_key(&bench, 0, true, &BigUint::from(0xFFFF_FFFBu32));
+        rsa_key(&bench, 0, false, &BigUint::from(3u32));
+        bench.poke(INPUT, &[2; RSA_WORDS * 4]);
+        bench.list(IN_LIST, &[(INPUT, (RSA_WORDS * 4) as u32)]);
+        bench.write(IN_LL_ADDR, IN_LIST);
+        bench.write(CONFIG, config(ALG_RSA, ALG_NOP, 0, DST_RSAREG));
+        bench.write(RSA_CONFIG, 0);
+        bench.write(RSA_KEY_SIZE, 3);
+        bench.write(RSA_EXP_SIZE, 1);
+        assert_eq!(status_after_start(&bench), INT_IN_DONE | INT_OP_DONE);
+
+        // Random numbers to memory read nothing and write their list.
+        bench.write(CONFIG, config(ALG_RNG, ALG_NOP, 0, DST_MEMORY));
+        bench.write(CRYPTO_CONFIG, INPUT_RANDOM << 3);
+        bench.write(CRYPTO_LAST_BLOCK, 1);
+        bench.list(OUT_LIST, &[(OUTPUT, 32)]);
+        bench.write(OUT_LL_ADDR, OUT_LIST);
+        assert_eq!(status_after_start(&bench), INT_OUT_DONE | INT_OP_DONE);
     }
 
     fn random(bench: &Bench) -> Vec<u8> {
