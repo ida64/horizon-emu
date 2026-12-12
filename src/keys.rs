@@ -63,6 +63,20 @@ const PACKAGE2_KEY_SOURCE: &str = "package2_key_source";
 const TSEC_KEY: &str = "tsec_key";
 const TSEC_ROOT_KEY_PREFIX: &str = "tsec_root_key_";
 const TSEC_SECRET_PREFIX: &str = "tsec_secret_";
+/// The game card controller's: see [`GameCardKeys`].
+const GC_HMAC_KEY_FOR_CV: &str = "gc_hmac_key_for_cv";
+const GC_HMAC_KEY_FOR_KEY_AND_IV: &str = "gc_hmac_key_for_key_and_iv";
+const GC_CV_CONSTANT_VALUE: &str = "gc_cv_constant_value";
+const GC_RSA_OAEP_LABEL_HASH: &str = "gc_rsa_oaep_label_hash";
+const GC_RSA_KEKEK_SOURCE: &str = "gc_rsa_kekek_source";
+const GC_RSA_KEK_SOURCE: &str = "gc_rsa_kek_source";
+const LOTUS_ASIC_CERTIFICATE: &str = "lotus_asic_certificate";
+const LOTUS_ASIC_RSA_PRIVATE_EXPONENT: &str = "lotus_asic_rsa_private_exponent";
+const LOTUS_CA_PUBK: &str = "lotus_ca_pubk";
+const XCI_HEADER_KEY: &str = "xci_header_key";
+const XCI_HEADER_PUBK: &str = "xci_header_pubk";
+const XCI_CERT_PUBK: &str = "xci_cert_pubk";
+const GAMECARD_RESEARCH_SEED: &str = "gamecard_research_seed";
 
 #[derive(Debug)]
 pub enum KeyError {
@@ -114,6 +128,47 @@ pub struct KeySet {
     /// By the two hex digits of each name.
     tsec_root_keys: BTreeMap<u8, Key>,
     tsec_secrets: BTreeMap<u8, Key>,
+    game_card: GameCardKeys,
+}
+
+/// What the game card slot's controller chip (the "Lotus" ASIC) and the
+/// filesystem process's game card library hold (see
+/// [`crate::soc::gamecard`]). Key files name them:
+///
+/// - `gc_hmac_key_for_cv`, `gc_hmac_key_for_key_and_iv`,
+///   `gc_cv_constant_value`, `gc_rsa_oaep_label_hash`: the link secrets the
+///   two share. FS keeps them encrypted in its image (Atmosphère's
+///   `gc_embedded_data_holder.cpp` names the four and how they are
+///   unwrapped); the chip has them built in.
+/// - `gc_rsa_kekek_source`, `gc_rsa_kek_source`: what FS hands `spl` to
+///   unwrap the console's game card key from its calibration data, the
+///   kek source and the key source of a retail console (FS data
+///   `0x1fd4d8` and `0x1fd4f8`).
+/// - `lotus_asic_certificate` (DER, any length) and
+///   `lotus_asic_rsa_private_exponent` (256 bytes, big-endian): the chip's
+///   identity, the certificate it serves and the key FS encrypts its random
+///   value to. Only a chip holds that key.
+/// - `lotus_ca_pubk`, `xci_cert_pubk`, `xci_header_pubk`: the moduli FS
+///   checks the chip's certificate, a card's certificate and a card's
+///   header against; `xci_header_key`: the key of the encrypted part of a
+///   card header.
+/// - `gamecard_research_seed` (32 bytes): the seed of a research trust
+///   chain that stands in for Nintendo's ([`crate::soc::gamecard::research`]).
+#[derive(Clone, Default)]
+pub struct GameCardKeys {
+    pub hmac_key_for_cv: Option<[u8; 32]>,
+    pub hmac_key_for_key_and_iv: Option<[u8; 32]>,
+    pub cv_constant_value: Option<Key>,
+    pub rsa_oaep_label_hash: Option<[u8; 32]>,
+    pub rsa_kekek_source: Option<Key>,
+    pub rsa_kek_source: Option<Key>,
+    pub lotus_certificate: Option<Vec<u8>>,
+    pub lotus_private_exponent: Option<[u8; 0x100]>,
+    pub lotus_ca_modulus: Option<[u8; 0x100]>,
+    pub card_ca_modulus: Option<[u8; 0x100]>,
+    pub header_ca_modulus: Option<[u8; 0x100]>,
+    pub header_key: Option<Key>,
+    pub research_seed: Option<[u8; 32]>,
 }
 
 /// Key values stay out of logs.
@@ -155,6 +210,34 @@ impl fmt::Debug for KeySet {
             .field("secure_boot_key", &self.secure_boot_key.is_some())
             .field("tsec_root_key_generations", &self.tsec_root_keys.keys())
             .field("tsec_secrets", &self.tsec_secrets.keys())
+            .field("game_card", &self.game_card)
+            .finish()
+    }
+}
+
+/// Which are there; values stay out of logs.
+impl fmt::Debug for GameCardKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GameCardKeys")
+            .field("hmac_key_for_cv", &self.hmac_key_for_cv.is_some())
+            .field(
+                "hmac_key_for_key_and_iv",
+                &self.hmac_key_for_key_and_iv.is_some(),
+            )
+            .field("cv_constant_value", &self.cv_constant_value.is_some())
+            .field("rsa_oaep_label_hash", &self.rsa_oaep_label_hash.is_some())
+            .field("rsa_kekek_source", &self.rsa_kekek_source.is_some())
+            .field("rsa_kek_source", &self.rsa_kek_source.is_some())
+            .field("lotus_certificate", &self.lotus_certificate.is_some())
+            .field(
+                "lotus_private_exponent",
+                &self.lotus_private_exponent.is_some(),
+            )
+            .field("lotus_ca_modulus", &self.lotus_ca_modulus.is_some())
+            .field("card_ca_modulus", &self.card_ca_modulus.is_some())
+            .field("header_ca_modulus", &self.header_ca_modulus.is_some())
+            .field("header_key", &self.header_key.is_some())
+            .field("research_seed", &self.research_seed.is_some())
             .finish()
     }
 }
@@ -212,6 +295,8 @@ impl KeySet {
                 keys.tsec_key = Some(key()?);
             } else if name == SECURE_BOOT_KEY {
                 keys.secure_boot_key = Some(key()?);
+            } else if let Some(parsed) = keys.game_card.parse(name, value) {
+                parsed.then_some(()).ok_or_else(malformed)?;
             } else if let Some((map, generation)) = [
                 (TSEC_ROOT_KEY_PREFIX, &mut keys.tsec_root_keys),
                 (TSEC_SECRET_PREFIX, &mut keys.tsec_secrets),
@@ -338,6 +423,41 @@ impl KeySet {
     pub fn tsec_secret(&self, index: u8) -> Option<&Key> {
         self.tsec_secrets.get(&index)
     }
+
+    /// The game card controller's keys and identity.
+    pub fn game_card(&self) -> &GameCardKeys {
+        &self.game_card
+    }
+}
+
+impl GameCardKeys {
+    /// Takes the line `name = value` if the name is one of these: `None`
+    /// if it is not, otherwise whether the value parsed.
+    fn parse(&mut self, name: &str, value: &str) -> Option<bool> {
+        fn set<const N: usize>(slot: &mut Option<[u8; N]>, value: &str) -> bool {
+            *slot = parse_hex(value);
+            slot.is_some()
+        }
+        Some(match name {
+            GC_HMAC_KEY_FOR_CV => set(&mut self.hmac_key_for_cv, value),
+            GC_HMAC_KEY_FOR_KEY_AND_IV => set(&mut self.hmac_key_for_key_and_iv, value),
+            GC_CV_CONSTANT_VALUE => set(&mut self.cv_constant_value, value),
+            GC_RSA_OAEP_LABEL_HASH => set(&mut self.rsa_oaep_label_hash, value),
+            GC_RSA_KEKEK_SOURCE => set(&mut self.rsa_kekek_source, value),
+            GC_RSA_KEK_SOURCE => set(&mut self.rsa_kek_source, value),
+            LOTUS_ASIC_RSA_PRIVATE_EXPONENT => set(&mut self.lotus_private_exponent, value),
+            LOTUS_CA_PUBK => set(&mut self.lotus_ca_modulus, value),
+            XCI_CERT_PUBK => set(&mut self.card_ca_modulus, value),
+            XCI_HEADER_PUBK => set(&mut self.header_ca_modulus, value),
+            XCI_HEADER_KEY => set(&mut self.header_key, value),
+            GAMECARD_RESEARCH_SEED => set(&mut self.research_seed, value),
+            LOTUS_ASIC_CERTIFICATE => {
+                self.lotus_certificate = parse_hex_bytes(value);
+                self.lotus_certificate.is_some()
+            }
+            _ => return None,
+        })
+    }
 }
 
 fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
@@ -350,6 +470,18 @@ fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
         *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
     Some(value)
+}
+
+/// Hex of any even length, at least one byte.
+fn parse_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
+    if pairs.is_empty() || !rest.is_empty() {
+        return None;
+    }
+    pairs
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect()
 }
 
 #[cfg(test)]
