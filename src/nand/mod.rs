@@ -413,6 +413,8 @@ pub enum NandError {
     Key(MissingKey),
     /// The TLS client key cannot be wrapped or unwrapped: why.
     SslKey(&'static str),
+    /// The game card key cannot be wrapped: why.
+    GameCardKey(&'static str),
     /// The calibration partition does not hold what was expected.
     Calibration(&'static str),
     /// No partition of that name holds a filesystem.
@@ -451,6 +453,7 @@ impl fmt::Display for NandError {
             Self::NotPartitioned => write!(f, "the image is not a partitioned user area"),
             Self::Key(missing) => write!(f, "cannot derive the storage keys: {missing}"),
             Self::SslKey(what) => write!(f, "TLS client key: {what}"),
+            Self::GameCardKey(what) => write!(f, "game card key: {what}"),
             Self::Calibration(what) => write!(f, "{what}"),
             Self::NoSuchVolume(name) => write!(f, "no partition {name} with a filesystem"),
             Self::Filesystem { partition, error } => write!(f, "{partition}: {error}"),

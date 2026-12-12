@@ -75,12 +75,14 @@
 //! (eShop, account authentication), personalized tickets and game cards
 //! will not work.
 
+mod game_card;
 mod ssl;
 
 use std::{fs::File, ops::Range, os::unix::fs::FileExt};
 
 use rsa::RsaPrivateKey;
 
+pub use self::game_card::GameCardIdentity;
 pub use self::ssl::SslIdentity;
 use super::{NandError, bis, crypto::sha256, partition_range, storage_keys};
 use crate::keys::KeySet;
@@ -816,6 +818,52 @@ pub fn set_wlan_mac_address(image: &File, keys: &KeySet, mac: [u8; 6]) -> Result
         .map_err(NandError::Image)
 }
 
+/// Gives the console whose calibration data the partitioned `image` holds
+/// a made-up game card identity ([`GameCardIdentity`]): its key in the
+/// extended game card key block (which [`install`] leaves unprogrammed)
+/// and its certificate, and leaves everything else as it is but the update
+/// count. The console is the one the eticket certificate names; its device
+/// ID is returned.
+pub fn install_game_card_identity(image: &File, keys: &KeySet) -> Result<u64, NandError> {
+    let cipher = storage_keys(image, keys)?.cipher(bis::KEY_CALIBRATION);
+    let mut data = vec![0; SIZE];
+    image
+        .read_exact_at(&mut data, partition_start())
+        .map_err(NandError::Image)?;
+    cipher.decrypt(0, &mut data);
+    if data[..4] != MAGIC {
+        return Err(NandError::Calibration(
+            "PRODINFO holds no calibration data under these keys",
+        ));
+    }
+    let device_id = device_id(&data).ok_or(NandError::Calibration(
+        "the eticket certificate in PRODINFO names no device ID",
+    ))?;
+    let identity = GameCardIdentity::generate(device_id);
+    data[EXTENDED_GAME_CARD_KEY.data()].fill(0);
+    put(
+        &mut data,
+        EXTENDED_GAME_CARD_KEY,
+        &identity.wrapped_key(keys, device_id)?,
+    );
+    seal_crc(&mut data, EXTENDED_GAME_CARD_KEY);
+    data[GAME_CARD_CERTIFICATE.offset..][..GAME_CARD_CERTIFICATE.capacity]
+        .copy_from_slice(&identity.certificate());
+    seal_hash(
+        &mut data,
+        &GAME_CARD_CERTIFICATE,
+        GAME_CARD_CERTIFICATE.capacity,
+    );
+    let updates = u16::from_le_bytes([data[14], data[15]]).saturating_add(1);
+    data[14..16].copy_from_slice(&updates.to_le_bytes());
+    seal_header(&mut data);
+    cipher.encrypt(0, &mut data);
+    image
+        .write_all_at(&data, partition_start())
+        .map_err(NandError::Image)?;
+    Ok(device_id)
+}
+
 fn partition_start() -> u64 {
     partition_range(PARTITION)
         .expect("the layout has the partition")
@@ -1165,5 +1213,65 @@ mod tests {
         );
         assert_eq!(patched_data[..14], expected[..14]);
         assert_eq!(patched_data[0x20..], expected[0x20..]);
+    }
+
+    #[test]
+    fn the_game_card_identity_is_where_commands_18_and_19_read_it() {
+        let keys = KeySet::parse(
+            &(ssl::tests::key_file()
+                + "gc_rsa_kekek_source = 00112233445566778899aabbccddeeff\n\
+                   gc_rsa_kek_source = ffeeddccbbaa99887766554433221100\n"),
+        )
+        .unwrap();
+        let identity = Identity {
+            device_id: ssl::tests::DEVICE_ID,
+            ..Identity::VIRTUAL_CONSOLE
+        };
+        let path = std::env::temp_dir().join(format!(
+            "horizon-emu-calibration-game-card-{}.img",
+            std::process::id()
+        ));
+        let image = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        format_user_area(&image).unwrap();
+        install(&image, &keys, &identity).unwrap();
+        let installed = install_game_card_identity(&image, &keys);
+        let mut data = vec![0; SIZE];
+        image
+            .read_exact_at(&mut data, partition_range("PRODINFO").unwrap().start)
+            .unwrap();
+        drop(image);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(installed.unwrap(), identity.device_id);
+        let cipher = BisKeys::derive(&keys).unwrap().cipher(bis::KEY_CALIBRATION);
+        cipher.decrypt(0, &mut data);
+
+        // Command 18: the extended key, the generation (0) last, zeros up
+        // to its CRC.
+        let game_card = GameCardIdentity::generate(identity.device_id);
+        let key = game_card.wrapped_key(&keys, identity.device_id).unwrap();
+        assert_eq!(data[0x3C20..][..key.len()], key);
+        assert!(
+            data[0x3C20 + key.len()..0x3D5E]
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+        assert_eq!(
+            data[0x3D5E..0x3D60],
+            crc16(&data[0x3C20..0x3D5E]).to_le_bytes()
+        );
+        // Command 19: the certificate, and its hash after it.
+        assert_eq!(data[0x2440..0x2840], game_card.certificate());
+        assert_eq!(data[0x2840..0x2860], sha256(&data[0x2440..0x2840]));
+        // Everything else as installed, one update later.
+        let mut expected = built(&identity);
+        expected[0x3C20..0x3D60].copy_from_slice(&data[0x3C20..0x3D60]);
+        expected[0x2440..0x2860].copy_from_slice(&data[0x2440..0x2860]);
+        assert_eq!(data[14..16], 2u16.to_le_bytes());
+        assert_eq!(data[0x40..], expected[0x40..]);
     }
 }
