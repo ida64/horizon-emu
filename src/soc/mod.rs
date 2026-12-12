@@ -27,6 +27,7 @@ pub mod evp;
 pub mod falcon_host;
 pub mod flow;
 pub mod fuse;
+pub mod gamecard;
 pub mod gm20b;
 pub mod gmix;
 pub mod gpio;
@@ -140,14 +141,14 @@ const SDMMC4_INTID: u32 = 32 + 31;
 /// SDMMC2: the port of the game card slot's controller chip. The
 /// filesystem process sets the port up when it starts its game card
 /// driver (accesses from `0x700b0200` about ten seconds into the boot).
-/// Nothing answers on it here: the slot is empty, and the controller chip
-/// behind the port is not modeled, so commands to it time out as on an
-/// empty port.
+/// The chip behind it ([`gamecard`]) is fitted when the machine has a chip
+/// identity for it; otherwise nothing answers, and commands to the port
+/// time out as on an empty one.
 ///
 /// Without the chip the driver tries again about every 2 s. In the IPC
 /// trace, FS sets `gpio` pad output low then high, turns the regulator on
-/// and sets the `clkrst` rate to 200 MHz every 2.0 s \[inference: that this
-/// is a retry of the chip's start-up\]. Requests that need the driver wait
+/// and sets the `clkrst` rate to 200 MHz every 2.0 s: the chip's reset
+/// ([`gamecard::RESET`]) and start-up. Requests that need the driver wait
 /// for it. At boot, `ns`'s `IDeviceOperator` command 225 (after
 /// `IsGameCardInserted` says no) took from 0.3 ms to 5.9 s across runs
 /// before failing with 2002-2629, and `am` waits for `ns` before it starts
@@ -345,9 +346,9 @@ const FUSES_THE_BOOTLOADER_CHECKS: [(u64, u32); 36] = [
 /// are assumed low until driven by their board devices. Both rails start
 /// out empty; [`Soc::seat_joycons`] is what changes that.
 ///
-/// Port S: the game card slot's detect switch on pin 3 (pin assignment
-/// recalled from open-source system software), taken to pull to ground
-/// when a card is in, like the microSD slot's; the slot is empty. The
+/// Port S: the game card slot's detect switch on pin 3 (Atmosphère's
+/// `gpio_internal_pad_map_combination.inc`), taken to pull to ground when
+/// a card is in, like the microSD slot's ([`gamecard::CARD_DETECT`]). The
 /// filesystem process's game card driver has the port sampled (read of
 /// `0x6000d438`). The port's other pins read low, which is an assumption.
 ///
@@ -532,7 +533,9 @@ pub struct Soc {
 impl Soc {
     /// Builds every block and places it at its address on `bus`. `emmc`
     /// holds the contents of the eMMC module and `sd_card` those of the
-    /// microSD card; without them their slots are empty. `start` is the
+    /// microSD card, and `game_card` is the game card slot's controller
+    /// chip and the card in the slot; without them their slots are empty.
+    /// `start` is the
     /// state the SoC is in: as the boot chain leaves it for the kernel, or
     /// out of reset for the boot chain to run on ([`Start`]).
     #[allow(clippy::too_many_arguments)]
@@ -543,6 +546,7 @@ impl Soc {
         clock: &Arc<GuestClock>,
         emmc: Option<EmmcImages>,
         sd_card: Option<SdCardImage>,
+        game_card: Option<gamecard::Slot>,
         start: Start<'_>,
         bus: &mut Bus,
     ) -> Result<Self, ImageError> {
@@ -1367,14 +1371,34 @@ impl Soc {
             Arc::clone(&soc.clock),
         );
         bus.map("SDMMC4", SDMMC4_BASE, sdmmc::SIZE, Box::new(sdmmc4));
+        let game_card = game_card.map(|slot| {
+            if slot.card.is_some() {
+                let (port, pin) = gamecard::CARD_DETECT;
+                soc.gpio
+                    .set_input(port, pin, false)
+                    .expect("the card detect port has its inputs listed");
+            }
+            Box::new(gamecard::Controller::new(
+                slot.identity,
+                slot.card,
+                params.rng_seed,
+                Arc::clone(&soc.notes),
+            )) as Box<dyn Card>
+        });
         let sdmmc2 = Sdmmc::new(
             soc.line(SDMMC2_INTID),
             DeviceMemory::new(&soc.mc, ram, mc::SMMU_SDMMC2A_ASID),
-            None,
+            game_card,
             sdmmc::Timing::INSTANT,
             Arc::clone(&soc.notes),
             Arc::clone(&soc.clock),
         );
+        let reset = sdmmc2.card_supply();
+        soc.gpio.observe_output(Box::new(move |port, pin, high| {
+            if (port, pin) == gamecard::RESET {
+                reset(high);
+            }
+        }));
         bus.map("SDMMC2", SDMMC2_BASE, sdmmc::SIZE, Box::new(sdmmc2));
         let sd_card = sd_card
             .map(|image| Box::new(SdCard::new(image, Arc::clone(&soc.notes))) as Box<dyn Card>);
@@ -1583,6 +1607,7 @@ mod tests {
             &clock,
             None,
             None,
+            None,
             Start::Kernel,
             &mut Bus::default(),
         )
@@ -1633,6 +1658,7 @@ mod tests {
             &gic,
             &ram,
             &clock,
+            None,
             None,
             None,
             Start::Kernel,

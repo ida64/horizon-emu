@@ -53,7 +53,10 @@ fn bootloader_hardware_state_check() {
     let mut bus = Bus::default();
     let fuses = crate::bootrom::Fuses::retail([0; 16], 0, crate::bootrom::ChipFuses::default());
     let start = super::Start::AfterRom { fuses: &fuses };
-    let _soc = Soc::new(&params, &gic, &ram, &clock, None, None, start, &mut bus).unwrap();
+    let _soc = Soc::new(
+        &params, &gic, &ram, &clock, None, None, None, start, &mut bus,
+    )
+    .unwrap();
 
     // package1ldr's enable_mem_ctl: MC_IRAM_REG_CTRL &= ~1, then the AHB
     // redirect aperture.

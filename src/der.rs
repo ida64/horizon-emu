@@ -214,7 +214,10 @@ mod tests {
     fn read_takes_back_what_element_makes() {
         let encoded = [element(4, &[7; 0x123]), vec![9]].concat();
         let (tag, whole, content, rest) = read(&encoded).unwrap();
-        assert_eq!((tag, whole.len(), content, rest), (4, 0x127, &[7; 0x123][..], &[9][..]));
+        assert_eq!(
+            (tag, whole.len(), content, rest),
+            (4, 0x127, &[7; 0x123][..], &[9][..])
+        );
         assert!(read(&[4, 0x82, 0x01]).is_none());
     }
 }
