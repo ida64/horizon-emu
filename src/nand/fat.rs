@@ -867,6 +867,9 @@ impl<S: Sectors> Fat32<S> {
     pub fn open(storage: S) -> Result<Self, FatError> {
         let mut volume = Self::read_volume(storage)?;
         volume.check_recovery()?;
+        volume.free_clusters = (2..volume.cluster_end)
+            .filter(|&cluster| volume.entry(cluster) == 0)
+            .count() as u32;
         Ok(volume)
     }
 
@@ -966,7 +969,7 @@ impl<S: Sectors> Fat32<S> {
         }
         let mut fat = vec![0; fat_bytes];
         storage.read(reserved.into(), &mut fat)?;
-        let mut volume = Self {
+        Ok(Self {
             storage,
             sectors_per_cluster,
             fat_start: reserved,
@@ -980,11 +983,7 @@ impl<S: Sectors> Fat32<S> {
             free_clusters: 0,
             next: 2,
             directories: BTreeMap::new(),
-        };
-        volume.free_clusters = (2..cluster_end)
-            .filter(|&cluster| volume.entry(cluster) == 0)
-            .count() as u32;
-        Ok(volume)
+        })
     }
 
     fn entry(&self, cluster: u32) -> u32 {
@@ -1083,18 +1082,16 @@ impl<S: Sectors> Fat32<S> {
         Ok(())
     }
 
-    /// Whether `name` in the directory at `directory` is a directory, and
-    /// its first cluster.
-    fn find(&mut self, directory: u32, name: &str) -> Result<Option<(bool, u32)>, FatError> {
+    /// Look up either the long name or its short alias.
+    fn find(&mut self, directory: u32, name: &str) -> Result<Option<&Entry>, FatError> {
         self.load(directory)?;
         let short = pack_short(&name.to_ascii_uppercase());
         let entries = &self.directories[&directory].entries;
-        let entry = entries.iter().find(|entry| {
+        Ok(entries.iter().find(|entry| {
             let long = entry.long_name.as_deref();
             long.is_some_and(|long| long.eq_ignore_ascii_case(name))
                 || short == Some(entry.short_name)
-        });
-        Ok(entry.map(|entry| (entry.directory, entry.cluster)))
+        }))
     }
 
     /// Adds `name` to the directory at `parent`. `path` names the entry in
@@ -1178,9 +1175,11 @@ impl<S: Sectors> Fat32<S> {
         let mut directory = self.root;
         for name in components {
             directory = match self.find(directory, name)? {
-                Some((true, cluster)) => cluster,
-                Some((false, _)) => return Err(FatError::NotADirectory(path.into())),
-                None if create => self.make_directory(directory, name, path, ATTRIBUTE_DIRECTORY)?,
+                Some(entry) if entry.directory => entry.cluster,
+                Some(_) => return Err(FatError::NotADirectory(path.into())),
+                None if create => {
+                    self.make_directory(directory, name, path, ATTRIBUTE_DIRECTORY)?
+                }
                 None => return Err(FatError::NotFound(path.into())),
             };
         }
@@ -1286,12 +1285,7 @@ impl<S: Sectors> Fat32<S> {
         if size.div_ceil(self.cluster_bytes() as u64) > self.free_clusters.into() {
             return Err(FatError::NoSpace);
         }
-        self.make_directory(
-            parent,
-            name,
-            path,
-            ATTRIBUTE_DIRECTORY | ATTRIBUTE_ARCHIVE,
-        )?;
+        self.make_directory(parent, name, path, ATTRIBUTE_DIRECTORY | ATTRIBUTE_ARCHIVE)?;
         let parts = size.div_ceil(part_size).max(1);
         for part in 0..parts {
             let length = part_size.min(size - part * part_size);
@@ -1403,52 +1397,40 @@ impl<S: Sectors> MountedFat32<S> {
             .next_back()
             .ok_or_else(|| FatError::NotFound(path.into()))?;
         let parent = self.0.walk(path, components, false)?;
-        self.0.load(parent)?;
-        let entry = self.0.directories[&parent]
-            .entries
-            .iter()
-            .find(|entry| entry.name().eq_ignore_ascii_case(name))
+        let entry = self
+            .0
+            .find(parent, name)?
+            .filter(|entry| !entry.directory)
             .ok_or_else(|| FatError::NotFound(path.into()))?;
-        if entry.directory {
-            return Err(FatError::NotFound(path.into()));
-        }
         Ok((entry.cluster, entry.size))
     }
 
-    /// The sectors of the file `path` that hold its first `length` bytes,
-    /// or all of them when it is shorter, each with the bytes of the file
-    /// it holds.
-    fn sectors(&mut self, path: &str, length: usize) -> Result<Vec<(u64, usize)>, FatError> {
-        let (first, size) = self.file(path)?;
-        let length = length.min(size as usize);
-        let chain = if size == 0 {
-            Vec::new()
-        } else {
-            self.0.chain(first)?
-        };
-        let per_cluster = self.0.sectors_per_cluster as usize;
-        let sectors = length.div_ceil(SECTOR_SIZE);
-        if sectors > chain.len() * per_cluster {
+    /// Validate the chain before any writes, including on fragmented files.
+    fn clusters(&self, first: u32, length: usize) -> Result<Vec<u32>, FatError> {
+        if length == 0 {
+            return Ok(Vec::new());
+        }
+        let chain = self.0.chain(first)?;
+        if length.div_ceil(self.0.cluster_bytes()) > chain.len() {
             return Err(FatError::Corrupt("a file is longer than its clusters"));
         }
-        Ok((0..sectors)
-            .map(|index| {
-                let cluster = chain[index / per_cluster];
-                let sector = self.0.cluster_sector(cluster) + (index % per_cluster) as u64;
-                (sector, (length - index * SECTOR_SIZE).min(SECTOR_SIZE))
-            })
-            .collect())
+        Ok(chain)
     }
 
     /// The first `length` bytes of the file `path`, or all of it when it is
     /// shorter.
     pub fn read(&mut self, path: &str, length: usize) -> Result<Vec<u8>, FatError> {
-        let mut data = Vec::with_capacity(length);
-        let mut sector_data = [0; SECTOR_SIZE];
-        for (sector, bytes) in self.sectors(path, length)? {
-            self.0.storage.read(sector, &mut sector_data)?;
-            data.extend_from_slice(&sector_data[..bytes]);
+        let (first, size) = self.file(path)?;
+        let length = length.min(size as usize);
+        let chain = self.clusters(first, length)?;
+        let mut data = vec![0; length.next_multiple_of(SECTOR_SIZE)];
+        for (cluster, chunk) in chain
+            .into_iter()
+            .zip(data.chunks_mut(self.0.cluster_bytes()))
+        {
+            self.0.storage.read(self.0.cluster_sector(cluster), chunk)?;
         }
+        data.truncate(length);
         Ok(data)
     }
 
@@ -1457,19 +1439,27 @@ impl<S: Sectors> MountedFat32<S> {
     /// end of their last sector on) stays. `contents` may not be longer
     /// than the file.
     pub fn overwrite(&mut self, path: &str, contents: &[u8]) -> Result<(), FatError> {
-        let (_, size) = self.file(path)?;
+        let (first, size) = self.file(path)?;
         if contents.len() > size as usize {
             return Err(FatError::LongerThanFile(path.into()));
         }
-        let mut sector_data = [0; SECTOR_SIZE];
-        for ((sector, bytes), chunk) in self
-            .sectors(path, contents.len())?
+        let chain = self.clusters(first, contents.len())?;
+        for (cluster, chunk) in chain
             .into_iter()
-            .zip(contents.chunks(SECTOR_SIZE))
+            .zip(contents.chunks(self.0.cluster_bytes()))
         {
-            sector_data.fill(0);
-            sector_data[..bytes].copy_from_slice(chunk);
-            self.0.storage.write(sector, &sector_data)?;
+            let sector = self.0.cluster_sector(cluster);
+            let (whole, tail) = chunk.split_at(chunk.len() / SECTOR_SIZE * SECTOR_SIZE);
+            if !whole.is_empty() {
+                self.0.storage.write(sector, whole)?;
+            }
+            if !tail.is_empty() {
+                let mut padded = [0; SECTOR_SIZE];
+                padded[..tail.len()].copy_from_slice(tail);
+                self.0
+                    .storage
+                    .write(sector + (whole.len() / SECTOR_SIZE) as u64, &padded)?;
+            }
         }
         Ok(())
     }
@@ -2173,6 +2163,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mounted_io_follows_fragmented_clusters_and_pads_only_the_last_sector() {
+        // Only the start of the volume is touched. Leave a gap after the
+        // first free cluster so that the file spans two separate runs.
+        let mut memory = Memory::new(SECTORS);
+        format(&mut memory, 0x50_0000, true, 7).unwrap();
+        let mut volume = Fat32::open(&mut memory).unwrap();
+        let bytes = volume.cluster_bytes();
+        assert!(bytes > 2 * SECTOR_SIZE);
+        volume.set_entry(volume.root + 2, END_OF_CHAIN);
+        let mut expected = pattern(bytes * 2, 3);
+        volume
+            .write_file("FILE", &mut expected.as_slice(), expected.len() as u64)
+            .unwrap();
+        volume.finish().unwrap();
+
+        let mut mounted = MountedFat32::open(&mut memory).unwrap();
+        let prefix = pattern(bytes + SECTOR_SIZE + 1, 7);
+        mounted.overwrite("file", &prefix).unwrap();
+        expected[..prefix.len()].copy_from_slice(&prefix);
+        expected[prefix.len()..bytes + 2 * SECTOR_SIZE].fill(0);
+        assert_eq!(mounted.read("FILE", usize::MAX).unwrap(), expected);
+        drop(mounted);
+        assert_eq!(Reader::open(&mut memory).file("FILE"), expected);
+    }
+
+    #[test]
     fn a_mounted_volume_has_file_contents_replaced_and_nothing_else() {
         let mut memory = Memory::new(SECTORS);
         format(&mut memory, SECTORS as u64, true, 7).unwrap();
@@ -2198,8 +2214,12 @@ pub(crate) mod tests {
             }]
         );
         assert_eq!(mounted.read(path, 700).unwrap(), old[..700]);
+        assert_eq!(mounted.read(path, usize::MAX).unwrap(), old);
+        let alias = "/Contents/registered/012345~1.nca";
+        assert!(mounted.read(alias, 0).unwrap().is_empty());
+        assert_eq!(mounted.read(alias, 513).unwrap(), old[..513]);
         let new = pattern(1200, 9);
-        mounted.overwrite(path, &new).unwrap();
+        mounted.overwrite(alias, &new).unwrap();
         assert!(matches!(
             mounted.overwrite(path, &pattern(5001, 9)),
             Err(FatError::LongerThanFile(_))
