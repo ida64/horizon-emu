@@ -384,6 +384,7 @@ fn power_on(rom: Option<RomImage>) -> Outcome {
         &clock,
         Some(emmc),
         None,
+        None,
         power_on.soc_start(),
         &mut bus,
     )

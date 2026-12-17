@@ -2474,7 +2474,7 @@ mod tests {
     fn laying_lines_side_by_side_matches_laying_them_one_after_the_other() {
         let (across, down) = (37usize, 23usize);
         let pixels: Vec<[u8; 4]> = (0..across * down)
-            .map(|n| (n as u32 * 0x0101_0007).to_le_bytes())
+            .map(|n| (n as u32).wrapping_mul(0x0101_0007).to_le_bytes())
             .collect();
         let put = |pixel: &[u8; 4], below: u32| below.rotate_left(5) ^ u32::from_le_bytes(*pixel);
         let (a, d) = (across as isize, down as isize);
@@ -2499,7 +2499,7 @@ mod tests {
                 step,
             };
             let below: Vec<u32> = (0..5 + count * (length + 3) + 7)
-                .map(|n| n as u32 * 2_654_435_761)
+                .map(|n| (n as u32).wrapping_mul(2_654_435_761))
                 .collect();
             let mut laid = below.clone();
             lay(&mut laid, &pixels, lines, put);
