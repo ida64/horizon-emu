@@ -546,7 +546,7 @@ fn guest_brk_reaches_the_guest_unchanged(vm: &Vm, loader: &Loader) {
     ] {
         let program = [add(1, 1, 1), brk(0x42), add(1, 1, 1)];
         let handlers: [(u64, &[u32]); 2] = [
-            (vector, &[hvc(0x77)]),
+            (vector, &[hvc(0x77), ERET]),
             (VECTOR_IRQ_EL1H, &[hvc(0x66), ERET]),
         ];
         let start = |core: &Core| {
@@ -596,8 +596,8 @@ fn guest_brk_reaches_the_guest_unchanged(vm: &Vm, loader: &Loader) {
         if pstate & 0xF != EL1H_IRQS_ON & 0xF {
             continue;
         }
-        // An interrupt that wins over the delivery sees the interrupted
-        // context as it was; the BRK is delivered after its handler returns.
+        // The host can take the pending IRQ before or after the forced
+        // synchronous exception. Check both deliveries in the observed order.
         let entry = loader.code(&program);
         let mut core = Core::new(vm, entry, loader.vectors(&handlers));
         start(&core);
@@ -605,13 +605,29 @@ fn guest_brk_reaches_the_guest_unchanged(vm: &Vm, loader: &Loader) {
         assert_eq!(core.run(), Event::Serviced);
         core.vcpu.set_pending_irq(true).unwrap();
         assert_eq!(core.run(), Event::Serviced);
-        assert_eq!(core.run(), Event::Hvc(0x66));
-        assert_eq!(
-            core.exception_registers()[1..],
-            [entry + 4, pstate, ESR_MARKER, FAR_MARKER]
-        );
-        assert_eq!(core.resume(), Event::Hvc(0x77));
-        assert_eq!(core.exception_registers(), expected(entry));
+        match core.run() {
+            Event::Hvc(0x66) => {
+                assert_eq!(
+                    core.exception_registers()[1..],
+                    [entry + 4, pstate, ESR_MARKER, FAR_MARKER]
+                );
+                assert_eq!(core.resume(), Event::Hvc(0x77));
+                assert_eq!(core.exception_registers(), expected(entry));
+            }
+            Event::Hvc(0x77) => {
+                assert_eq!(core.exception_registers(), expected(entry));
+                // Return past BRK with interrupts enabled.
+                core.vcpu.set_sys_reg(SysReg::ELR_EL1, entry + 8).unwrap();
+                // HVF clears the IRQ input on every exit. Keep the line asserted.
+                core.vcpu.set_pending_irq(true).unwrap();
+                assert_eq!(core.resume(), Event::Hvc(0x66));
+                assert_eq!(
+                    core.exception_registers()[1..],
+                    [entry + 8, pstate, brk_syndrome, FAR_MARKER]
+                );
+            }
+            event => panic!("unexpected exception handler: {event:?}"),
+        }
     }
 }
 
@@ -643,34 +659,38 @@ fn an_external_abort_reaches_the_guest_vectors(vm: &Vm, loader: &Loader) {
 fn an_interrupt_can_preempt_the_step_off_a_breakpoint(vm: &Vm, loader: &Loader) {
     let handlers: [(u64, &[u32]); 1] = [(VECTOR_IRQ_EL1H, &[hvc(0x66), ERET])];
 
-    // Interrupt asserted while resuming: the instruction under the
-    // breakpoint is preempted and the breakpoint is reported again when the
-    // handler returns to it.
     let entry = counting_loop(loader, 1);
     let body = entry + 4;
-    let mut core = Core::new(vm, entry, loader.vectors(&handlers));
-    core.vcpu.set_pstate(EL1H_IRQS_ON).unwrap();
-    core.debug.add_breakpoint(body).unwrap();
-    assert_eq!(core.resume(), Event::Breakpoint(body));
-    assert!(core.debug.wants_interrupts_deferred(&core.vcpu).unwrap());
-    core.vcpu.set_pending_irq(true).unwrap();
-    assert_eq!(core.run(), Event::Serviced);
-    assert_eq!(core.run(), Event::Hvc(0x66));
-    assert_eq!(core.reg(SysReg::ELR_EL1), body);
-    assert_eq!(core.reg(SysReg::SPSR_EL1), EL1H_IRQS_ON);
-    assert_eq!(core.resume(), Event::Breakpoint(body));
-    assert_eq!(core.x(1), 0);
+    let vectors = loader.vectors(&handlers);
+    for defer in [false, true] {
+        let mut core = Core::new(vm, entry, vectors);
+        core.vcpu.set_pstate(EL1H_IRQS_ON).unwrap();
+        core.debug.add_breakpoint(body).unwrap();
+        assert_eq!(core.resume(), Event::Breakpoint(body));
+        assert!(core.debug.wants_interrupts_deferred(&core.vcpu).unwrap());
+        core.vcpu.set_pending_irq(!defer).unwrap();
+        assert_eq!(core.run(), Event::Serviced);
 
-    // Interrupt held back for the one entry that asks for it: exactly one
-    // report per executed instruction.
-    assert!(core.debug.wants_interrupts_deferred(&core.vcpu).unwrap());
-    assert_eq!(core.run(), Event::Serviced);
-    assert_eq!(core.x(1), 1);
-    assert!(!core.debug.wants_interrupts_deferred(&core.vcpu).unwrap());
-    core.vcpu.set_pending_irq(true).unwrap();
-    assert_eq!(core.run(), Event::Hvc(0x66));
-    assert_eq!(core.reg(SysReg::ELR_EL1), body + 4);
-    assert_eq!(core.resume(), Event::Hvc(0));
+        // Some hosts finish the single step before sampling the IRQ. If it
+        // preempted the step, returning must report the breakpoint again.
+        if !defer && core.pc() == vectors + VECTOR_IRQ_EL1H {
+            assert_eq!(core.run(), Event::Hvc(0x66));
+            assert_eq!(core.reg(SysReg::ELR_EL1), body);
+            assert_eq!(core.reg(SysReg::SPSR_EL1), EL1H_IRQS_ON);
+            assert_eq!(core.resume(), Event::Breakpoint(body));
+            assert_eq!(core.x(1), 0);
+            assert!(core.debug.wants_interrupts_deferred(&core.vcpu).unwrap());
+            assert_eq!(core.run(), Event::Serviced);
+        }
+        assert_eq!(core.pc(), body + 4);
+        assert_eq!(core.x(1), 1);
+        assert!(!core.debug.wants_interrupts_deferred(&core.vcpu).unwrap());
+        core.vcpu.set_pending_irq(true).unwrap();
+        assert_eq!(core.run(), Event::Hvc(0x66));
+        assert_eq!(core.reg(SysReg::ELR_EL1), body + 4);
+        assert_eq!(core.reg(SysReg::SPSR_EL1), EL1H_IRQS_ON);
+        assert_eq!(core.resume(), Event::Hvc(0));
+    }
 }
 
 /// Supervisor call tracing passes its breakpoints on the kernel's vector
