@@ -102,8 +102,9 @@ impl From<HvError> for MachineError {
 /// vector, where every supervisor call enters the kernel.
 const LOWER_EL_SYNC_VECTOR: u64 = 0x400;
 
-/// Image address of the `ERET` through which a 64-bit supervisor call
-/// returns to its caller: the last instruction of the kernel's dispatcher
+/// Image addresses, one per kernel known, of the `ERET` through which a 64-bit
+/// supervisor call returns to its caller: the last instruction of the kernel's
+/// dispatcher; the addresses below are those of 23.5.0
 /// (0x800c5114, which the lower-EL synchronous handler branches to for
 /// exception class `SVC64`). Just before it the dispatcher has restored the
 /// caller's `ELR_EL1` and stack pointer; `X0`-`X7` are as the call's handler
@@ -111,7 +112,10 @@ const LOWER_EL_SYNC_VECTOR: u64 = 0x400;
 /// thread's kernel stack. Calls that do not return (`ExitThread`,
 /// `ExitProcess`) and calls the dispatcher refuses, which leave through the
 /// user exception path and its own `ERET` at 0x800c5320, never get here.
-const SVC_RETURN: u64 = 0x800C_5488;
+const SVC_RETURNS: [u64; 2] = [
+    0x800C_5588, // 23.6.0
+    0x800C_5488, // 23.5.0
+];
 const ERET: u32 = 0xD69F_03E0;
 
 /// At most this much of the memory a supervisor call names is captured.
@@ -639,8 +643,8 @@ impl fmt::Display for CoreStop {
             }
             Self::UnknownSupervisorReturn => write!(
                 f,
-                "cannot trace supervisor calls: this kernel image has no ERET at \
-                 {SVC_RETURN:#x}, where the kernel that tracing knows returns from them"
+                "cannot trace supervisor calls: this kernel image has no ERET at any of \
+                 {SVC_RETURNS:x?}, where the kernels that tracing knows return from them"
             ),
             Self::Bpmp { pc } => write!(f, "the BPMP stopped at {pc:#010x} (see the note)"),
             Self::Monitor { pc } => write!(
@@ -1864,7 +1868,7 @@ struct SvcProbes {
     /// Whether the vector's first instruction is a `CLREX`, which the
     /// host carries out in place of the core (see [`pass_clrex`]).
     vector_clears_exclusives: bool,
-    /// [`SVC_RETURN`] where the kernel has relocated it.
+    /// The kernel's one of [`SVC_RETURNS`] where the kernel has relocated it.
     returns: u64,
 }
 
@@ -2204,19 +2208,22 @@ impl<'env> Session<'env> {
                 && let Some(slide) = self.kernel_slide(vcpu)?
                 && let Some(image) = self.machine.image.get()
             {
-                let instruction = SVC_RETURN
-                    .checked_sub(image.load_address())
-                    .and_then(|offset| image.bytes().get(offset as usize..)?.first_chunk());
-                if instruction != Some(&ERET.to_le_bytes()) {
+                let returns = SVC_RETURNS.into_iter().find(|address| {
+                    let instruction = address
+                        .checked_sub(image.load_address())
+                        .and_then(|offset| image.bytes().get(offset as usize..)?.first_chunk());
+                    instruction == Some(&ERET.to_le_bytes())
+                });
+                let Some(returns) = returns else {
                     return Ok(Some(CoreStop::UnknownSupervisorReturn));
-                }
+                };
                 let svc = SvcProbes {
                     vector,
                     vector_clears_exclusives: self
                         .machine
                         .instruction_at(vcpu, vector)?
                         .is_some_and(|word| word & !CLREX_IMMEDIATE == CLREX),
-                    returns: SVC_RETURN.wrapping_add(slide),
+                    returns: returns.wrapping_add(slide),
                 };
                 for address in [svc.vector, svc.returns] {
                     if let Err(error) = probes.debug.add_breakpoint(address) {

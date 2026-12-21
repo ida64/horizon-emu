@@ -17,9 +17,9 @@
 //! its size, and nothing else of the image moves. The replacement checks
 //! both and refuses otherwise.
 //!
-//! The two modules are those of firmware 23.5.0, recognized by the GNU
-//! build ID in their read-only data and by the SHA-256 of the key at its
-//! place; anything else is refused.
+//! The two modules are those of firmware 23.5.0 or 23.6.0, recognized by
+//! the GNU build ID in their read-only data and by the SHA-256 of the key
+//! at its place; anything else is refused.
 
 use std::fmt;
 
@@ -31,14 +31,18 @@ use super::SIGNATURE_SIZE;
 /// replaces.
 struct PinnedKey {
     module: &'static str,
-    build_id: [u8; 20],
-    /// Offset of the key in the read-only segment.
+    builds: [Build; 2],
+    /// Offset of the key in the read-only segment, the same in each build.
     offset: usize,
-    /// Its address in the module.
-    address: u64,
     /// SHA-256 of the key that is to be there.
     expected: [u8; 32],
     what: &'static str,
+}
+
+/// A build of a module that is known, and the key's address in it.
+struct Build {
+    id: [u8; 20],
+    address: u64,
 }
 
 const fn hex_digit(character: u8) -> u8 {
@@ -63,17 +67,37 @@ const fn hex<const N: usize>(text: &str) -> [u8; N] {
 const PINNED_KEYS: [PinnedKey; 2] = [
     PinnedKey {
         module: "FS",
-        build_id: hex("d74281247f248db5b9a700e7c72f19d4d71e022b"),
+        builds: [
+            // 23.6.0
+            Build {
+                id: hex("56361725bfadefe93142a10cd454d068ea4aa213"),
+                address: 0x1e5a07,
+            },
+            // 23.5.0
+            Build {
+                id: hex("d74281247f248db5b9a700e7c72f19d4d71e022b"),
+                address: 0x1e3a07,
+            },
+        ],
         offset: 0x4a07,
-        address: 0x1e3a07,
         expected: hex("5f6be31c316e7cb21ca7b9a1706a9d5804eb905372efcb56d193f2af9e8ad1fa"),
         what: "retail NCA header key, signature key generation 1",
     },
     PinnedKey {
         module: "Loader",
-        build_id: hex("5f98fb58e2f419b903b94b7c68481e71c469b7f6"),
+        builds: [
+            // 23.6.0
+            Build {
+                id: hex("45e2369519e7dabb67e667fbecb7a62d754acfd1"),
+                address: 0x34a04,
+            },
+            // 23.5.0
+            Build {
+                id: hex("5f98fb58e2f419b903b94b7c68481e71c469b7f6"),
+                address: 0x34a04,
+            },
+        ],
         offset: 0xa04,
-        address: 0x34a04,
         expected: hex("a83598cf449c7f8720e3b8f9cd12da396b5ddf40f8647a94e2bb4fd92c1b699e"),
         what: "retail ACID key, signature key generation 1",
     },
@@ -105,7 +129,7 @@ impl fmt::Display for KeyError {
             Self::Malformed(what) => write!(f, "malformed INI1: {what}"),
             Self::NoModule(module) => write!(f, "the INI1 has no {module}"),
             Self::UnknownBuild { module } => {
-                write!(f, "{module} is not the firmware 23.5.0 build")
+                write!(f, "{module} is not the firmware 23.5.0 or 23.6.0 build")
             }
             Self::UnexpectedKey { module } => {
                 write!(f, "{module} does not hold the expected key at its place")
@@ -302,18 +326,21 @@ fn replace_literals(
 }
 
 /// Puts `key` in place of the key `pinned` names, in the stored read-only
-/// segment `stored` of its module.
-fn replace_key(
+/// segment `stored` of its module, and returns which build that is.
+fn replace_key<'a>(
     stored: &mut [u8],
     kip: &Kip,
-    pinned: &PinnedKey,
+    pinned: &'a PinnedKey,
     key: &[u8; SIGNATURE_SIZE],
-) -> Result<(), KeyError> {
+) -> Result<&'a Build, KeyError> {
     let module = pinned.module;
     let ro = unpack_segment(stored, kip.compressed, kip.size)?.bytes;
-    if build_id(&ro) != Some(&pinned.build_id[..]) {
-        return Err(KeyError::UnknownBuild { module });
-    }
+    let id = build_id(&ro);
+    let build = pinned
+        .builds
+        .iter()
+        .find(|build| id == Some(&build.id[..]))
+        .ok_or(KeyError::UnknownBuild { module })?;
     let place = pinned.offset..pinned.offset + SIGNATURE_SIZE;
     let found = ro
         .get(place.clone())
@@ -324,7 +351,7 @@ fn replace_key(
     if !replace_literals(stored, kip.compressed, kip.size, place, key)? {
         return Err(KeyError::NotLiteral { module });
     }
-    Ok(())
+    Ok(build)
 }
 
 /// Replaces, in `ini1`, the filesystem process's NCA header key and the
@@ -341,17 +368,17 @@ pub fn install_homebrew_keys(
             .iter()
             .find(|kip| kip.name == pinned.module)
             .ok_or(KeyError::NoModule(pinned.module))?;
-        replace_key(&mut ini1[kip.stored.clone()], kip, pinned, key)?;
+        let build = replace_key(&mut ini1[kip.stored.clone()], kip, pinned, key)?;
         report.push(format!(
             "{} (build {}): {} at {:#x} (.rodata+{:#x}) replaced by the homebrew test key",
             pinned.module,
-            pinned
-                .build_id
+            build
+                .id
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>(),
             pinned.what,
-            pinned.address,
+            build.address,
             pinned.offset,
         ));
     }
