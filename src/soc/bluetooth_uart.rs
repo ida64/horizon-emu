@@ -269,9 +269,9 @@ impl Peer for Line {
 
 /// Delivers what the controller on `uart` does of its own accord at the
 /// guest time it is due, from a thread of its own, until the port is gone.
-/// Nothing is delivered while guest time stands still: the machine is
-/// paused, perhaps being saved, and what was due waits in the line's
-/// state.
+/// Nothing is delivered while guest time stands still
+/// ([`Serial::deliver`]): the machine is paused, perhaps being saved, and
+/// what was due waits in the line's state.
 pub fn keep_radio(uart: &Arc<Serial>, clock: Arc<GuestClock>) {
     let uart: Weak<Serial> = Arc::downgrade(uart);
     std::thread::Builder::new()
@@ -292,12 +292,8 @@ pub fn keep_radio(uart: &Arc<Serial>, clock: Arc<GuestClock>) {
                     return;
                 };
                 let now = clock.now();
-                if clock.is_paused() {
-                    next = now + LOOK;
-                    continue;
-                }
                 next = uart
-                    .deliver(now)
+                    .deliver(&clock)
                     .unwrap_or(now + LOOK)
                     .max(now + Duration::from_millis(1));
             }
@@ -307,8 +303,10 @@ pub fn keep_radio(uart: &Arc<Serial>, clock: Arc<GuestClock>) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{atomic::AtomicUsize, mpsc};
+
     use super::*;
-    use crate::{bus::MmioDevice, soc::serial::Serial};
+    use crate::{bus::MmioDevice, snapshot::Snapshot, soc::serial::Serial};
 
     fn line() -> Line {
         let clock = Arc::new(GuestClock::new());
@@ -395,5 +393,124 @@ mod tests {
             uart.read(0, 0, 4).unwrap();
         }
         assert_eq!(uart.read(0, 8, 4), Some(0xc1));
+    }
+
+    /// Says that someone is at the peer, then holds them there until let
+    /// go: the port is locked meanwhile.
+    type Hold = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+    /// Sends a byte whenever it is asked for what is due, and counts how
+    /// often it was.
+    struct Beacon {
+        asked: Arc<AtomicUsize>,
+        due: Option<Hold>,
+        byte: Option<Hold>,
+    }
+
+    impl Beacon {
+        fn stand(hold: &mut Option<Hold>) {
+            if let Some((there, go)) = hold.take() {
+                there.send(()).unwrap();
+                go.recv().unwrap();
+            }
+        }
+    }
+
+    impl Peer for Beacon {
+        fn byte(&mut self, _byte: u8) -> Result<Vec<u8>, String> {
+            Self::stand(&mut self.byte);
+            Ok(Vec::new())
+        }
+
+        fn clear_to_send(&self) -> bool {
+            true
+        }
+
+        fn due(&mut self, _now: Duration) -> Result<(Vec<u8>, Option<Duration>), String> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            Self::stand(&mut self.due);
+            Ok((vec![0], None))
+        }
+
+        fn save(&self) -> Result<Vec<u8>, SnapshotError> {
+            Ok(Vec::new())
+        }
+
+        fn restore(&mut self, _state: &[u8]) -> Result<(), SnapshotError> {
+            Ok(())
+        }
+    }
+
+    /// Guest time stops while the radio delivers: once the port has
+    /// quiesced, what was under way has raised the line.
+    #[test]
+    fn a_delivery_under_way_when_guest_time_stops_is_over_once_the_port_quiesced() {
+        let (there, standing) = mpsc::channel();
+        let (go, held) = mpsc::channel();
+        let beacon = Beacon {
+            asked: Arc::default(),
+            due: Some((there, held)),
+            byte: None,
+        };
+        let line = Arc::new(AtomicBool::new(false));
+        let output = Arc::clone(&line);
+        let uart = Arc::new(Serial::new(
+            Box::new(beacon),
+            Box::new(move |level| output.store(level, Ordering::SeqCst)),
+            Arc::default(),
+        ));
+        // Received data interrupts.
+        uart.write(0, 4, 4, 1).unwrap();
+        let clock = Arc::new(GuestClock::new());
+        keep_radio(&uart, Arc::clone(&clock));
+        standing.recv_timeout(Duration::from_secs(10)).unwrap();
+        clock.pause();
+        std::thread::scope(|scope| {
+            let quiesced = scope.spawn(|| {
+                uart.quiesce().unwrap();
+                line.load(Ordering::SeqCst)
+            });
+            std::thread::sleep(LOOK * 3);
+            go.send(()).unwrap();
+            assert!(quiesced.join().unwrap());
+        });
+    }
+
+    /// Guest time stops while the radio waits for the port, to deliver what
+    /// was due before: it delivers nothing until time runs again.
+    #[test]
+    fn the_radio_delivers_nothing_it_did_not_begin_before_guest_time_stopped() {
+        let (there, standing) = mpsc::channel();
+        let (go, held) = mpsc::channel();
+        let asked: Arc<AtomicUsize> = Arc::default();
+        let beacon = Beacon {
+            asked: Arc::clone(&asked),
+            due: None,
+            byte: Some((there, held)),
+        };
+        let uart = Arc::new(Serial::new(
+            Box::new(beacon),
+            Box::new(|_| {}),
+            Arc::default(),
+        ));
+        let clock = Arc::new(GuestClock::new());
+        keep_radio(&uart, Arc::clone(&clock));
+        std::thread::scope(|scope| {
+            scope.spawn(|| uart.write(0, 0, 4, 0).unwrap());
+            standing.recv_timeout(Duration::from_secs(10)).unwrap();
+            // Long enough for the radio to come to the port.
+            std::thread::sleep(LOOK * 3);
+            clock.pause();
+            let before = asked.load(Ordering::SeqCst);
+            go.send(()).unwrap();
+            std::thread::sleep(LOOK * 3);
+            assert_eq!(asked.load(Ordering::SeqCst), before);
+            clock.resume();
+            let resumed = clock.now();
+            while asked.load(Ordering::SeqCst) == before {
+                assert!(clock.now() - resumed < Duration::from_secs(10), "never on");
+                std::thread::yield_now();
+            }
+        });
     }
 }

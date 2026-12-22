@@ -75,6 +75,11 @@ impl Stamp {
             ..self
         }
     }
+
+    /// The mark memory was watched with, if it was.
+    pub fn mark(&self) -> Option<WatchMark> {
+        self.watched
+    }
 }
 
 /// Ranges an epoch holds before it is ended early (everything is compared

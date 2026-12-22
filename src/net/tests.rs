@@ -20,6 +20,11 @@ const CONSOLE_MAC: [u8; 6] = [0x98, 0xb6, 0xe9, 0x12, 0x34, 0x56];
 const ALIAS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const TIMEOUT: Duration = Duration::from_secs(5);
 const TCP_PSH: u8 = 0x08;
+/// Stall limit of the tests about it: short enough to sit out, long enough
+/// for a loaded machine to acknowledge in time.
+const STALL: Duration = Duration::from_secs(1);
+/// A silence that exceeds [`STALL`].
+const QUIET: Duration = Duration::from_millis(1300);
 
 struct Harness {
     router: Arc<Router>,
@@ -28,6 +33,10 @@ struct Harness {
 }
 
 fn harness(dns_upstream: SocketAddr) -> Harness {
+    harness_with_stall(dns_upstream, super::engine::STALL_TIMEOUT)
+}
+
+fn harness_with_stall(dns_upstream: SocketAddr, stall_timeout: Duration) -> Harness {
     let (tx, frames) = mpsc::channel();
     let router = Router::with_settings(
         Box::new(move |f| {
@@ -36,6 +45,7 @@ fn harness(dns_upstream: SocketAddr) -> Harness {
         Settings {
             dns_upstream,
             loopback_alias: Some(ALIAS),
+            stall_timeout,
         },
     );
     let trace = Arc::new(Mutex::new(Vec::new()));
@@ -732,6 +742,170 @@ fn tcp_concurrent_flows_stay_separate() {
         assert_eq!(data, format!("flow-{port}"));
     }
     drop(servers.join().unwrap());
+}
+
+/// An established TCP flow through a router of its own with the limit
+/// [`STALL`], held at both ends.
+struct Flow {
+    h: Harness,
+    host: TcpStream,
+    /// The console's endpoint, and the one it sees at the other end.
+    me: SocketAddrV4,
+    remote: SocketAddrV4,
+    /// The console's next sequence number, and the next it expects.
+    snd: u32,
+    rcv: u32,
+}
+
+impl Flow {
+    /// A connection the console makes.
+    fn outgoing() -> Flow {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let remote = SocketAddrV4::new(ALIAS, listener.local_addr().unwrap().port());
+        let me = console(50003);
+        let h = harness_with_stall(unused_dns(), STALL);
+        let (host, rcv) = tcp_open(&h, &listener, me, remote);
+        Flow {
+            h,
+            host,
+            me,
+            remote,
+            snd: 1001,
+            rcv,
+        }
+    }
+
+    /// A connection made to the console through a forwarded host port.
+    fn forwarded() -> Flow {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let host_port = listener.local_addr().unwrap();
+        let me = console(5000);
+        let h = harness_with_stall(unused_dns(), STALL);
+        h.router.forward_from(listener, me.port()).unwrap();
+        // Once this is answered the router knows the console's MAC.
+        h.router.send(&arp_frame(ARP_REQUEST, CONSOLE_IP, GATEWAY));
+        h.expect("ARP reply", |f| {
+            (wire::parse_ethernet(f)?.ethertype == ETHERTYPE_ARP).then_some(())
+        });
+        let host = TcpStream::connect(host_port).unwrap();
+        host.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let syn = h.expect("SYN", |f| {
+            parse_tcp(f).filter(|s| s.dst == me && s.flags & TCP_SYN != 0)
+        });
+        let mut flow = Flow {
+            h,
+            host,
+            me,
+            remote: syn.src,
+            snd: 7000,
+            rcv: syn.seq.wrapping_add(1),
+        };
+        flow.reply(TCP_SYN | TCP_ACK, &[]);
+        flow.snd += 1;
+        flow
+    }
+
+    /// Sends a segment from the console.
+    fn reply(&self, flags: u8, data: &[u8]) {
+        self.h.router.send(&tcp_frame(
+            self.me,
+            self.remote,
+            self.snd,
+            self.rcv,
+            flags,
+            data,
+        ));
+    }
+
+    /// The next segment for the console satisfying `pred`; a reset fails the
+    /// test.
+    fn segment(&self, what: &str, pred: impl Fn(&Segment) -> bool) -> Segment {
+        self.h.expect(what, |f| {
+            let s = parse_tcp(f)?;
+            assert_eq!(s.flags & TCP_RST, 0, "reset instead of {what}");
+            pred(&s).then_some(s)
+        })
+    }
+
+    /// Carries `data` to the console, which acknowledges it.
+    fn host_sends(&mut self, data: &[u8]) {
+        self.host.write_all(data).unwrap();
+        let mut got = Vec::new();
+        while got.len() < data.len() {
+            let s = self.segment("data", |s| s.seq == self.rcv && !s.data.is_empty());
+            self.rcv = self.rcv.wrapping_add(s.data.len() as u32);
+            got.extend(s.data);
+        }
+        assert_eq!(got, data);
+        self.reply(TCP_ACK, &[]);
+    }
+
+    /// Carries `data` from the console to the host.
+    fn console_sends(&mut self, data: &[u8]) {
+        self.reply(TCP_ACK | TCP_PSH, data);
+        self.snd += data.len() as u32;
+        let mut got = vec![0; data.len()];
+        self.host.read_exact(&mut got).unwrap();
+        assert_eq!(got, data);
+    }
+}
+
+/// A connection on which everything is acknowledged stays open past the
+/// stall limit, whoever opened it and whoever speaks first afterwards.
+#[test]
+fn tcp_idle_flows_outlive_the_stall_limit() {
+    let open = || [Flow::outgoing(), Flow::forwarded()];
+    let (mut host_first, mut console_first) = (open(), open());
+    for flow in host_first.iter_mut().chain(&mut console_first) {
+        flow.host_sends(b"hello");
+        flow.console_sends(b"world");
+    }
+    std::thread::sleep(QUIET);
+    for flow in &mut host_first {
+        flow.host_sends(b"news");
+        flow.console_sends(b"reply");
+    }
+    for flow in &mut console_first {
+        flow.console_sends(b"request");
+        flow.host_sends(b"answer");
+    }
+}
+
+/// The server's FIN on a connection that was idle past the stall limit
+/// arrives as a FIN, and the console can still send past the limit after it.
+#[test]
+fn tcp_idle_flow_closes_gracefully() {
+    let mut flow = Flow::outgoing();
+    flow.host_sends(b"hello");
+    std::thread::sleep(QUIET);
+    flow.host.shutdown(std::net::Shutdown::Write).unwrap();
+    flow.segment("FIN", |s| s.seq == flow.rcv && s.flags & TCP_FIN != 0);
+    flow.rcv = flow.rcv.wrapping_add(1);
+    flow.reply(TCP_ACK, &[]);
+    std::thread::sleep(QUIET);
+    flow.console_sends(b"last words");
+    flow.reply(TCP_FIN | TCP_ACK, &[]);
+    flow.segment("ACK of the console's FIN", |s| s.ack == flow.snd + 1);
+    assert_eq!(flow.host.read(&mut [0]).unwrap(), 0);
+}
+
+/// A console that no longer acknowledges is given up when the stall limit
+/// has passed since the data was sent, not since it was last heard from, and
+/// the host's end is reset.
+#[test]
+fn tcp_flow_is_reset_when_the_console_stops_acknowledging() {
+    for mut flow in [Flow::outgoing(), Flow::forwarded()] {
+        flow.host_sends(b"hello");
+        std::thread::sleep(QUIET);
+        let sent = Instant::now();
+        flow.host.write_all(b"lost").unwrap();
+        flow.segment("data", |s| s.data == b"lost");
+        flow.h
+            .expect("RST", |f| parse_tcp(f).filter(|s| s.flags & TCP_RST != 0));
+        assert!(sent.elapsed() > STALL / 2, "given up at once");
+        let error = flow.host.read(&mut [0]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
 }
 
 #[test]

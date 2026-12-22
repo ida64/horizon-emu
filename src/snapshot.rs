@@ -61,10 +61,15 @@ pub trait Snapshot: Send + Sync {
     /// memory), and what was due by the paused guest time and is done by a
     /// thread of its own whenever that thread gets to it (a frame boundary,
     /// a timer) is done now; work a part's thread holds back while guest
-    /// time stands still can stay pending, saved as such. Otherwise a
-    /// thread could change the part, and the interrupt lines it drives,
-    /// after the interrupt controller was saved. Called for every part
-    /// before any part saves.
+    /// time stands still can stay pending, saved as such, if the thread
+    /// looks at the clock under the lock it then works under, and this
+    /// takes that lock. Otherwise a thread could change the part, and the
+    /// interrupt lines it drives, after the interrupt controller was saved.
+    ///
+    /// Called for every part, then for every part once more, before any
+    /// part saves: work that finishes may hand some to another part (a
+    /// host1x channel's run queues pictures at NVENC), which the second
+    /// call finishes. What was handed on must not hand on more.
     fn quiesce(&self) -> Result<(), SnapshotError> {
         Ok(())
     }

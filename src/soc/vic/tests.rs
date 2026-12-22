@@ -247,11 +247,9 @@ fn a_semi_planar_slot_upsamples_chroma_between_its_samples() {
     let base = SLOT_BASE;
     // Luma 4x2, chroma 2x1 pairs (pitches 4 and 2 × 2 bytes).
     bench.set(base + 0x48, 3 | 1 << 14 | 1 << 32);
-    let one = 256u64;
-    bench.set(base + 0x60, one);
-    bench.set(base + 0x68, one << 20 | 1 << 63);
-    bench.set(base + 0x70, one << 40);
-    bench.set(base + 0x78, 0);
+    for (offset, word) in IDENTITY_MATRIX {
+        bench.set(offset, word);
+    }
     const CHROMA: u64 = INPUT + 0x1000;
     bench.poke(INPUT, &[10, 20, 30, 40, 50, 60, 70, 80]);
     bench.poke(CHROMA, &[100, 200, 110, 210]);
@@ -281,6 +279,113 @@ fn a_semi_planar_slot_needs_its_chroma_plane_and_a_colour_matrix() {
     assert_eq!(bench.send(methods), None);
     let notes = bench.notes.take();
     assert!(notes[0].contains("colour matrix"), "{notes:?}");
+}
+
+/// The method state keeps its values between EXECUTEs, and a driver sets
+/// only the plane addresses a format has: an NV12 slot composed after a
+/// fully planar one finds that one's V address still in place, and takes
+/// its chroma from the pairs all the same.
+#[test]
+fn a_semi_planar_slot_ignores_the_v_address_an_earlier_planar_one_left() {
+    let mut bench = Bench::new();
+    bench.output(31, None, (4, 2), [0, 0, 3, 1]);
+    bench.slot(0, 71, None, (4, 2), [0, 0, 3, 1], [0, 0, 3, 1]);
+    for (offset, word) in IDENTITY_MATRIX {
+        bench.set(offset, word);
+    }
+    const PAIRS: u64 = INPUT + 0x1000;
+    bench.poke(INPUT, &[10, 20, 30, 40, 50, 60, 70, 80]);
+    bench.poke(CHROMA_U, &[0x22; 4]);
+    bench.poke(CHROMA_V, &[0x33; 4]);
+    bench.poke(PAIRS, &[100, 200, 110, 210]);
+    let mut compose = |words: (u64, u64), chroma: &[(u32, u64)]| {
+        bench.set(SLOT_BASE + 0x40, words.0);
+        bench.set(SLOT_BASE + 0x48, words.1);
+        let mut methods = methods(Some(INPUT));
+        let execute = methods.pop().unwrap();
+        methods.extend(
+            chroma
+                .iter()
+                .map(|&(method, address)| (method, (address >> 8) as u32)),
+        );
+        methods.push(execute);
+        let outcome = bench.send(methods);
+        assert_eq!(outcome, Some(()), "{:?}", bench.notes.take());
+        [0, 1, 2, 3].map(|x| bench.peek(OUTPUT + 4 * x))
+    };
+    let planar = compose(
+        planar_words(71, [0, 1], (4, 2), (4, 2), (4, 1)),
+        &[(0x404, CHROMA_U), (0x408, CHROMA_V)],
+    );
+    assert_eq!(planar, [10, 20, 30, 40].map(|y| [y, 0x22, 0x33, 0xff]));
+    let semi_planar = compose(
+        planar_words(68, [0, 0], (4, 2), (4, 2), (2, 1)),
+        &[(0x404, PAIRS)],
+    );
+    assert_eq!(
+        semi_planar,
+        [
+            [10, 100, 200, 0xff],
+            [20, 105, 205, 0xff],
+            [30, 110, 210, 0xff],
+            [40, 110, 210, 0xff],
+        ]
+    );
+}
+
+/// Device address 0 is a luma plane's address like any other, of a slot
+/// and of the output; a chroma address the format uses that is still 0
+/// was never set.
+#[test]
+fn a_yuv_surface_takes_luma_at_device_address_0_and_refuses_chroma_there() {
+    // `methods` with the luma address `luma` and, if set, the U/V pairs'.
+    let with_planes = |luma: u32, pairs: Option<u32>| {
+        let mut methods = methods(Some(INPUT));
+        let execute = methods.pop().unwrap();
+        methods.push((luma, 0));
+        methods.extend(pairs.map(|method| (method, (CHROMA_U >> 8) as u32)));
+        methods.push(execute);
+        methods
+    };
+
+    let mut bench = Bench::new();
+    bench.output(31, None, (2, 2), [0, 0, 1, 1]);
+    bench.slot(0, 68, None, (2, 2), [0, 0, 1, 1], [0, 0, 1, 1]);
+    bench.set(SLOT_BASE + 0x48, 1 | 1 << 14);
+    for (offset, word) in IDENTITY_MATRIX {
+        bench.set(offset, word);
+    }
+    bench.poke(0, &[10, 20, 30, 40]);
+    bench.poke(CHROMA_U, &[100, 200]);
+    assert_eq!(bench.send(with_planes(0x400, None)), None);
+    let notes = bench.notes.take();
+    assert!(notes[0].contains("2-plane YUV surface"), "{notes:?}");
+    let outcome = bench.send(with_planes(0x400, Some(0x404)));
+    assert_eq!(outcome, Some(()), "{:?}", bench.notes.take());
+    let pixels = [10, 20, 30, 40].map(|y| [y, 100, 200, 0xff]);
+    assert_eq!(bench.peek_bytes(OUTPUT, 16), pixels.concat());
+
+    let mut bench = Bench::new();
+    bench.set(0x18, rect([0, 0, 1, 1]));
+    let (w0, w1) = planar_words(68, [0, 0], (2, 2), (2, 2), (1, 1));
+    bench.set(0x20, w0);
+    bench.set(0x28, w1);
+    for (offset, word) in YCBCR_MATRIX {
+        bench.set(offset, word);
+    }
+    bench.slot(0, 31, None, (2, 2), [0, 0, 1, 1], [0, 0, 1, 1]);
+    let (red, green, blue) = ([0xff, 0, 0, 0xff], [0, 0xff, 0, 0xff], [0, 0, 0xff, 0xff]);
+    bench.poke(INPUT, &[red, green, blue, [0, 0, 0, 0xff]].concat());
+    bench.poke(0, &[0x11; 4]);
+    assert_eq!(bench.send(with_planes(0x720, None)), None);
+    let notes = bench.notes.take();
+    assert!(notes[0].contains("output: plane addresses"), "{notes:?}");
+    assert_eq!(bench.peek(0), [0x11; 4]);
+    let outcome = bench.send(with_planes(0x720, Some(0x724)));
+    assert_eq!(outcome, Some(()), "{:?}", bench.notes.take());
+    assert_eq!(bench.peek(0), [76, 150, 29, 0]);
+    // The top left pixel's own, red: U 85.0, V 255.
+    assert_eq!(bench.peek_bytes(CHROMA_U, 2), [85, 255]);
 }
 
 /// Slot 0 as [`Bench::slot`] sets it, with filter length `length` on both
@@ -398,11 +503,9 @@ fn a_planar_n422r_slot_upsamples_chroma_vertically() {
     let (w0, w1) = planar_words(71, [0, 1], (2, 4), (2, 4), (2, 2));
     bench.set(base + 0x40, w0);
     bench.set(base + 0x48, w1);
-    let one = 256u64;
-    bench.set(base + 0x60, one);
-    bench.set(base + 0x68, one << 20 | 1 << 63);
-    bench.set(base + 0x70, one << 40);
-    bench.set(base + 0x78, 0);
+    for (offset, word) in IDENTITY_MATRIX {
+        bench.set(offset, word);
+    }
     bench.poke(INPUT, &[10, 20, 30, 40, 50, 60, 70, 80]);
     bench.poke(CHROMA_U, &[100, 120, 200, 220]);
     bench.poke(CHROMA_V, &[40, 44, 80, 84]);
@@ -479,6 +582,15 @@ fn a_channel_submission_composes_and_signals_its_syncpoint() {
     assert_eq!(bench.peek(OUTPUT + 4), [5, 6, 7, 0xff]);
     assert!(bench.notes.take().is_empty());
 }
+
+/// Slot 0's colour matrix as the identity, coefficients 1.0 = 256 (shift
+/// 0): R, G, B are the Y, U, V of a YUV slot.
+const IDENTITY_MATRIX: [(usize, u64); 4] = [
+    (SLOT_BASE + 0x60, 256),
+    (SLOT_BASE + 0x68, 256 << 20 | 1 << 63),
+    (SLOT_BASE + 0x70, 256 << 40),
+    (SLOT_BASE + 0x78, 0),
+];
 
 /// BT.601 full-range RGB to YCbCr (JFIF), as the output matrix of the
 /// EXECUTE seen when News opens: coefficients over 2^19 (shift 11), chroma

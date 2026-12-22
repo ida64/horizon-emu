@@ -13,18 +13,19 @@ use objc2_metal::{
     MTLRenderCommandEncoder, MTLScissorRect, MTLViewport, MTLVisibilityResultMode, MTLWinding,
 };
 
-use super::super::raster::{ColorOutput, Compare, Triangle};
+use super::super::blend::Blend;
+use super::super::raster::{self, ColorOutput, Compare, Triangle};
 use super::super::resources::Writes;
 use super::super::shader::msl::{self, TextureKind, Translated};
 use super::super::surface::{Rect, Surface};
 use super::super::texture::{Tic, Tsc};
 use super::super::{GpuMemory, Unmodeled};
 use super::{
-    ARENA_LIMIT, Arena, Content, Draw, Encoder, Geometry, Gpu, MetalTexture, NativeDraw,
-    NativeIndices, NativeVertices, Pipeline, PipelineKey, Program2, Renderer, Sampled, Sampler,
-    Stage, State, UPLOAD_LIMIT, VISIBILITY_DRAWS, VertexProgram, bind, buffer, build_pipeline,
-    bytes_of, bytes_of_u32, compare_number, composite_kind, format, query_words, stage_constants,
-    stencil_words,
+    ARENA_LIMIT, Arena, Content, Draw, Encoder, Geometry, Gpu, MetalTexture, NOT_COUNTED,
+    NativeDraw, NativeIndices, NativeVertices, Pipeline, PipelineKey, Program2, Renderer, Sampled,
+    Sampler, Stage, State, UPLOAD_LIMIT, VISIBILITY_DRAWS, VertexProgram, bind, buffer,
+    build_pipeline, bytes_of, bytes_of_u32, compare_number, composite_kind, format, query_words,
+    stage_constants, stencil_words,
 };
 
 /// Why a draw is not recorded.
@@ -54,6 +55,7 @@ struct VertexStage<'a> {
 struct Attachment<'a> {
     surface: Surface,
     color: &'a ColorOutput,
+    blend: Option<Blend>,
     pixel_format: MTLPixelFormat,
 }
 
@@ -336,12 +338,7 @@ impl Renderer {
         if scissor.is_empty() {
             return Ok(());
         }
-        encoder.setScissorRect(MTLScissorRect {
-            x: scissor.x0 as usize,
-            y: scissor.y0 as usize,
-            width: (scissor.x1 - scissor.x0) as usize,
-            height: (scissor.y1 - scissor.y0) as usize,
-        });
+        encoder.setScissorRect(scissor_rect(scissor));
         let [r, g, b, a] = draw.blend_constant;
         encoder.setBlendColorRed_green_blue_alpha(r, g, b, a);
 
@@ -604,7 +601,7 @@ impl PipelineKey {
                         .iter()
                         .enumerate()
                         .fold(0u8, |m, (i, &w)| m | (u8::from(w) << i));
-                    (format.0, color.blend, mask, color.output)
+                    (format.0, attachment.blend, mask, color.output)
                 })
                 .collect(),
             alpha_test: draw.alpha_test.is_some(),
@@ -853,7 +850,9 @@ impl State {
     }
 
     /// One draw per sample of multisampled targets, each into its layer
-    /// (see `Translated::source`).
+    /// (see `Translated::source`). An edge of the guest's viewport may run
+    /// between the samples of a pixel: each layer of a native draw has the
+    /// scissor of its sample.
     fn issue(
         &mut self,
         encoder: &Encoder,
@@ -869,13 +868,26 @@ impl State {
             None => None,
         };
         for layer in 0..samples.count() as u32 {
+            if !samples.is_single()
+                && let Some(viewport) = vertex.and_then(|stage| stage.native.viewport)
+            {
+                let position = samples.positions[layer as usize];
+                let scissor = draw
+                    .bounds
+                    .intersect(&raster::rectangle_pixels(viewport, position));
+                if scissor.is_empty() {
+                    continue;
+                }
+                encoder.setScissorRect(scissor_rect(scissor));
+            }
             if host_counted {
                 let feedback = self.feedback()?;
                 let call = feedback.counted.len();
                 feedback.counted.push(feedback.slot);
                 encoder.setVisibilityResultMode_offset(MTLVisibilityResultMode::Counting, 8 * call);
             } else {
-                encoder.setVisibilityResultMode_offset(MTLVisibilityResultMode::Disabled, 0);
+                encoder
+                    .setVisibilityResultMode_offset(MTLVisibilityResultMode::Disabled, NOT_COUNTED);
             }
             // SAFETY: Metal retains the buffers and copies bytes; the
             // index buffer holds the indices drawn, and binding indices
@@ -890,11 +902,12 @@ impl State {
                         samples.offset(layer as usize).map(|o| 0.5 - f64::from(o))
                     };
                     encoder.setViewport(viewport(size, shift));
-                    let mut view = [0u32; 10];
+                    let mut view = [0u32; 11];
                     for (word, value) in view.iter_mut().zip(native.view) {
                         *word = value.to_bits();
                     }
                     view[9] = layer;
+                    view[10] = u32::from(native.viewport.is_some());
                     bind(
                         &mut self.arena,
                         encoder,
@@ -998,6 +1011,11 @@ fn attachments<'a>(draw: &Draw<'a>) -> Result<Vec<Attachment<'a>>, Refusal> {
         attachments.push(Attachment {
             surface: draw.surfaces[color.window],
             color,
+            blend: if color.format.alpha_unused() {
+                color.blend.map(format::opaque_blend)
+            } else {
+                color.blend
+            },
             pixel_format,
         });
     }
@@ -1085,9 +1103,9 @@ fn vertex_queries(draw: &Draw<'_>, stage: &VertexStage<'_>) -> Result<Vec<u32>, 
 }
 
 /// The LOD bias of each slot and a spare one; then, for depth
-/// comparisons, each slot's function, filter (bit 3 linear) and mip filter
-/// (bits 5:4) as the bits of a float, each slot's least level of detail,
-/// and each slot's greatest.
+/// comparisons, each slot's function, filter (bit 3 linear), mip filter
+/// (bits 5:4) and clamp of the reference (bit 6) as the bits of a float,
+/// each slot's least level of detail, and each slot's greatest.
 fn slot_words(translated: &Translated, slots: &[Option<Slot>]) -> Vec<f32> {
     let of = |value: &dyn Fn(&Tic, &Tsc) -> f32| -> Vec<f32> {
         slots
@@ -1107,9 +1125,12 @@ fn slot_words(translated: &Translated, slots: &[Option<Slot>]) -> Vec<f32> {
         });
     biases
         .chain([0.0])
-        .chain(of(&|_, tsc| {
+        .chain(of(&|tic, tsc| {
             f32::from_bits(
-                tsc.compare_func | u32::from(tsc.mag_linear) << 3 | (tsc.mip_filter & 3) << 4,
+                tsc.compare_func
+                    | u32::from(tsc.mag_linear) << 3
+                    | (tsc.mip_filter & 3) << 4
+                    | u32::from(tic.clamps_reference()) << 6,
             )
         }))
         .chain(of(&|tic, tsc| tic.lod_range(tsc).0))
@@ -1151,6 +1172,15 @@ fn viewport([width, height]: [f32; 2], [x, y]: [f64; 2]) -> MTLViewport {
         height: f64::from(height),
         znear: 0.0,
         zfar: 1.0,
+    }
+}
+
+fn scissor_rect(rect: Rect) -> MTLScissorRect {
+    MTLScissorRect {
+        x: rect.x0 as usize,
+        y: rect.y0 as usize,
+        width: (rect.x1 - rect.x0) as usize,
+        height: (rect.y1 - rect.y0) as usize,
     }
 }
 

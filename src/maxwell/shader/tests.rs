@@ -183,7 +183,7 @@ fn assembled(words: &[u64]) -> Program {
     header[0x48] = 15;
     with_header(&header, words)
 }
-fn with_header(header: &[u8; 0x50], words: &[u64]) -> Program {
+pub(super) fn with_header(header: &[u8; 0x50], words: &[u64]) -> Program {
     let mut bytes = header.to_vec();
     for chunk in words.chunks(3) {
         bytes.extend_from_slice(&0u64.to_le_bytes());
@@ -303,6 +303,54 @@ fn texs_quad_derivatives_and_helpers() {
     assert!((ddx[0] - 0.1).abs() < 1e-7);
     assert!((ddy[1] - 0.2).abs() < 1e-7);
     assert_eq!(bias, 0.0);
+}
+/// `TXD` applies texel offsets only with AOFFI. The register after the
+/// coordinates (R6 here) holds them in its high half, and an array's
+/// layer in its low one; where it holds neither it is no operand, and
+/// whatever the program keeps there (1.0: 0x3f80 in the high half)
+/// must not show.
+#[test]
+fn txd_offsets_need_aoffi() {
+    let mut handles = [0; 36];
+    handles[32..36].copy_from_slice(&0x12345678u32.to_le_bytes());
+    for (array, aoffi, r6, layer, offset) in [
+        (0, 0, 1f32.to_bits(), 0, [0, 0, 0]),
+        (1, 0, 0x3f80_0002, 2, [0, 0, 0]),
+        (0, 1, 0x00f1_0002, 0, [1, -1, 0]),
+        (1, 1, 0x00f1_0002, 2, [1, -1, 0]),
+    ] {
+        // 2D, components RGBA to R0, derivatives from R8; TXD of handle
+        // c2[0x20] with its coordinates from R4, TXD.B of the handle in
+        // R3 with them after it.
+        let operands =
+            0x0038_0000_0007_0000 | (8 << 20) | (2 | array) << 28 | (15 << 31) | (aoffi << 35);
+        for txd in [
+            0xde00_0000_0000_0000 | operands | (4 << 8) | (8 << 36),
+            0xde40_0000_0000_0000 | operands | (3 << 8),
+        ] {
+            let p = assembled(&[
+                mov(3, 0x12345678),
+                mov(4, 0.25f32.to_bits()),
+                mov(5, 0.75f32.to_bits()),
+                mov(6, r6),
+                txd,
+                0xe30000000007000f,
+            ]);
+            let t = Textures::default();
+            let mut env = environment(&t);
+            env.const_buffers[2] = ConstantBuffer::whole(&handles);
+            fragment(&p, &env, &[Plane::default(); 256]);
+            let samples = t.samples.borrow();
+            assert_eq!(samples.len(), 4);
+            for (handle, request) in samples.iter() {
+                assert_eq!(*handle, 0x12345678);
+                assert_eq!(request.coords, [0.25, 0.75, 0.0]);
+                assert_eq!(request.array, array == 1);
+                assert_eq!(request.layer, layer, "{txd:#x}");
+                assert_eq!(request.offset, offset, "{txd:#x}");
+            }
+        }
+    }
 }
 /// Real ui2d stage pair: NVN containers at ELF offsets 0x4be500 (VS)
 /// and 0x4beb00 (PS). Layout inferred from their disassembly: VS c3
@@ -500,6 +548,77 @@ fn counted_loop_breaks_at_predicate() {
     let t = Textures::default();
     let q = fragment(&p, &environment(&t), &[Plane::default(); 256]);
     assert_eq!(q.outputs[0].colors[0][0].to_bits(), 3);
+}
+
+/// Loops as Mesa's nv50_ir emits them, PBK before the loop and PCNT at its
+/// head, whose BRK and CONT leave entries of other kinds behind.
+///
+/// The first counts R4 to 3 and leaves from inside an if: BRK with a PCNT
+/// and an SSY entry above its PBK. The second does so with a `switch` in
+/// its body (a PBK of its own), which window x < 1 leaves with `continue`:
+/// CONT with a PBK entry above its PCNT; the others leave it with BRK and
+/// add 16 to R5.
+pub(super) fn loops_with_continue() -> [Vec<u64>; 2] {
+    const PBK: u64 = 0xe2a0000000070000;
+    const PCNT: u64 = 0xe2b0000000070000;
+    const EXIT: u64 = 0xe30000000007000f;
+    const COUNT: u64 = 0x1c00000000170404; // IADD32I R4, R4, 1
+    const DONE: u64 = 0x366c038000370407; // ISETP P0 = R4 >= 3
+    [
+        vec![
+            mov(4, 0),
+            branch(PBK, 1, 10),
+            branch(PCNT, 2, 2),
+            COUNT,
+            DONE,
+            branch(0xe290000000070000, 5, 8), // SSY
+            0xe34000000000000f,               // @P0 BRK
+            0xf0f800000007000f,               // SYNC
+            0xe35000000007000f,               // CONT
+            mov(4, 999),
+            0x5c98078000470000, // MOV R0, R4
+            EXIT,
+        ],
+        vec![
+            0xe003ff870ff7ff06, // IPA R6, a[0x70] (window x)
+            mov(7, 1f32.to_bits()),
+            0x5bb100000007000f | (6 << 8) | (7 << 20) | (7 << 39), // FSETP P1
+            branch(PBK, 3, 14),
+            branch(PCNT, 4, 4),
+            COUNT,
+            DONE,
+            0xe34000000000000f, // @P0 BRK
+            branch(PBK, 8, 11),
+            0xe35000000001000f, // @P1 CONT
+            0xe34000000007000f, // BRK
+            0x1c00000001070505, // IADD32I R5, R5, 16
+            0xe35000000007000f, // CONT
+            mov(4, 999),
+            0x5c98078000470000, // MOV R0, R4
+            0x5c98078000570001, // MOV R1, R5
+            EXIT,
+        ],
+    ]
+}
+
+/// BRK and CONT go to the innermost entry of their own kind, whatever is
+/// stacked above it.
+#[test]
+fn break_and_continue_drop_entries_of_other_kinds() {
+    let t = Textures::default();
+    let mut planes = [Plane::default(); 256];
+    planes[0x70 / 4] = Plane {
+        base: 0.0,
+        dx: 1.0,
+        dy: 0.0,
+    };
+    let [nested_break, nested_continue] = loops_with_continue().map(|words| {
+        let q = fragment(&assembled(&words), &environment(&t), &planes);
+        q.outputs
+            .map(|o| [o.colors[0][0].to_bits(), o.colors[0][1].to_bits()])
+    });
+    assert_eq!(nested_break, [[3, 0]; 4]);
+    assert_eq!(nested_continue, [[3, 0], [3, 32], [3, 0], [3, 32]]);
 }
 
 #[test]

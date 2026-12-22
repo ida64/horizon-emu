@@ -82,6 +82,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::time::Duration;
 
 /// The router's own MAC address, used for [`GATEWAY`] and [`DNS`].
 ///
@@ -120,6 +121,10 @@ struct Settings {
     /// 127.0.0.1 instead (same port). `None` in production; tests use it to
     /// reach local servers through an ordinary-looking destination.
     loopback_alias: Option<Ipv4Addr>,
+    /// How long the console may stay silent while it owes an acknowledgement
+    /// of data before its TCP connection is reset. 120 s in production; tests
+    /// shorten it.
+    stall_timeout: Duration,
 }
 
 /// Callback receiving trace lines; see [`Router::set_trace`].
@@ -166,6 +171,7 @@ impl Router {
             Settings {
                 dns_upstream: resolver.unwrap_or_else(dns::host_resolver),
                 loopback_alias: None,
+                stall_timeout: engine::STALL_TIMEOUT,
             },
         )
     }

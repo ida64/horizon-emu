@@ -10,6 +10,7 @@ pub const SIGNALLING: u16 = 0x0001;
 pub const FIRST_DYNAMIC: u16 = 0x0040;
 
 /// Signalling command codes (Vol 3 Part A §4).
+pub const COMMAND_REJECT: u8 = 0x01;
 pub const CONNECTION_REQUEST: u8 = 0x02;
 pub const CONNECTION_RESPONSE: u8 = 0x03;
 pub const CONFIGURATION_REQUEST: u8 = 0x04;
@@ -20,6 +21,10 @@ pub const ECHO_REQUEST: u8 = 0x08;
 pub const ECHO_RESPONSE: u8 = 0x09;
 pub const INFORMATION_REQUEST: u8 = 0x0a;
 pub const INFORMATION_RESPONSE: u8 = 0x0b;
+
+/// Command reject reason (§4.1): the command names a channel its receiver
+/// does not have.
+pub const INVALID_CID: u16 = 0x0002;
 
 /// Connection response results (§4.3): success, pending.
 pub const CONNECTION_SUCCESSFUL: u16 = 0x0000;

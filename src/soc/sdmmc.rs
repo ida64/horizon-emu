@@ -575,7 +575,8 @@ impl Sdmmc {
 
     /// The completion thread: raises the interrupt line at the guest time
     /// the card is done, without the driver looking. Does nothing while
-    /// guest time stands still.
+    /// guest time stands still, which it looks at under the lock
+    /// [`Snapshot::quiesce`] takes.
     fn tell_when_done(
         shared: &Shared,
         clock: &GuestClock,
@@ -858,6 +859,14 @@ impl Drop for Sdmmc {
 }
 
 impl Snapshot for Sdmmc {
+    /// Waits for a completion the thread was telling the driver of when
+    /// guest time stopped; one it has not begun with stays held, and is
+    /// saved so.
+    fn quiesce(&self) -> Result<(), SnapshotError> {
+        drop(self.shared.host.lock().unwrap());
+        Ok(())
+    }
+
     fn save(&self) -> Result<Vec<u8>, SnapshotError> {
         let host = self.shared.host.lock().unwrap();
         encode(&Saved {
@@ -1048,7 +1057,10 @@ impl MmioDevice for Sdmmc {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
 
     use super::{
         super::{emmc, mc},
@@ -1061,9 +1073,14 @@ mod tests {
     const BUFFER: u64 = 0x1_0000;
     const BUFFER_PHYSICAL: u64 = RAM_BASE + 0x8000;
 
+    /// Says that the line is about to rise, then holds it until let go.
+    type Hold = Arc<Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>;
+
     struct Bench {
         sdmmc: Sdmmc,
         line: Arc<AtomicBool>,
+        /// What holds the line the next time it rises, if a test set it.
+        hold: Hold,
         ram: Arc<GuestRam>,
         clock: Arc<GuestClock>,
     }
@@ -1106,9 +1123,17 @@ mod tests {
             }
             let line = Arc::new(AtomicBool::new(false));
             let output = Arc::clone(&line);
+            let hold: Hold = Arc::default();
+            let held = Arc::clone(&hold);
             let clock = Arc::new(GuestClock::new());
             let sdmmc = Sdmmc::new(
-                Box::new(move |level| output.store(level, Ordering::SeqCst)),
+                Box::new(move |level| {
+                    if level && let Some((rising, go)) = held.lock().unwrap().take() {
+                        rising.send(()).unwrap();
+                        go.recv().unwrap();
+                    }
+                    output.store(level, Ordering::SeqCst)
+                }),
                 DeviceMemory::new(&memory_controller, &ram, mc::SMMU_SDMMC4A_ASID),
                 card,
                 timing,
@@ -1118,6 +1143,7 @@ mod tests {
             let bench = Self {
                 sdmmc,
                 line,
+                hold,
                 ram,
                 clock,
             };
@@ -1288,6 +1314,34 @@ mod tests {
             u64::from(NORMAL_COMMAND_COMPLETE | NORMAL_TRANSFER_COMPLETE)
         );
         assert!(bench.line.load(Ordering::SeqCst));
+    }
+
+    /// Guest time stops while the completion thread tells the driver that
+    /// the card is done: once the controller has quiesced, the line is up.
+    #[test]
+    fn a_completion_under_way_when_guest_time_stops_is_over_once_quiesced() {
+        let bench = Bench::timed(
+            true,
+            Timing {
+                access: Duration::from_millis(5),
+                ..Timing::INSTANT
+            },
+        );
+        let (rising, risen) = mpsc::channel();
+        let (go, held) = mpsc::channel();
+        *bench.hold.lock().unwrap() = Some((rising, held));
+        bench.transfer(18, 8, 1, BUFFER, true);
+        risen.recv_timeout(Duration::from_secs(10)).unwrap();
+        bench.clock.pause();
+        thread::scope(|scope| {
+            let quiesced = scope.spawn(|| {
+                bench.sdmmc.quiesce().unwrap();
+                bench.line.load(Ordering::SeqCst)
+            });
+            thread::sleep(Duration::from_millis(50));
+            go.send(()).unwrap();
+            assert!(quiesced.join().unwrap());
+        });
     }
 
     #[test]

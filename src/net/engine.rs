@@ -22,11 +22,13 @@
 //! console's FIN becomes `shutdown(Write)` on the host socket after the
 //! buffered data. Host errors abort the smoltcp socket (RST to the console);
 //! a console RST closes the host socket with `SO_LINGER` 0 (RST to the
-//! server). Timeouts: handshake with the console 30 s, no ACK progress while
-//! data is outstanding 120 s (smoltcp `set_timeout`), half-closed flows
-//! 120 s after the first FIN; idle open connections are kept indefinitely,
-//! like a NAT with long TCP timeouts. At most 512 TCP flows and 64 pending
-//! connects exist; beyond that SYNs are answered with RST.
+//! server). Timeouts: handshake with the console 30 s; 120 s without a
+//! segment from the console while it has data to acknowledge (smoltcp
+//! `set_timeout`, armed only then); half-closed flows 120 s after the first
+//! FIN, which also bounds the wait for the ACK of our FIN. Idle open
+//! connections are kept indefinitely, like a NAT with long TCP timeouts. At
+//! most 512 TCP flows and 64 pending connects exist; beyond that SYNs are
+//! answered with RST.
 //!
 //! smoltcp resolves the console's MAC with ARP. Because "any IP" mode makes
 //! it claim every address in ARP, its ARP never reaches the console: the
@@ -65,9 +67,8 @@ const MAX_PENDING_CONNECTS: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time the console has to complete the handshake after our SYN-ACK.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-/// smoltcp aborts when the console ACKs nothing for this long while data is
-/// outstanding.
-const STALL_TIMEOUT: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(120);
+/// Default of [`Settings::stall_timeout`].
+pub(super) const STALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// Time a half-closed flow may linger after the first FIN.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(120);
 /// UDP flows without traffic in either direction for this long are closed.
@@ -613,7 +614,6 @@ impl Engine {
                 tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
             );
             socket.set_nagle_enabled(false);
-            socket.set_timeout(Some(STALL_TIMEOUT));
             let opened = socket.connect(
                 self.iface.context(),
                 (IpAddress::Ipv4(CONSOLE_IP), console.port()),
@@ -967,7 +967,6 @@ impl Engine {
             tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
         );
         socket.set_nagle_enabled(false);
-        socket.set_timeout(Some(STALL_TIMEOUT));
         let endpoint = IpListenEndpoint {
             addr: Some(IpAddress::Ipv4(*key.remote.ip())),
             port: key.remote.port(),
@@ -1051,9 +1050,17 @@ impl Engine {
     /// send the resulting segments, and remove finished flows.
     fn pump_tcp(&mut self) {
         self.poll_iface();
+        let stall_timeout = self.settings.stall_timeout.into();
         for flow in self.tcp.values_mut() {
             if let TcpFlow::Open(sp) = flow {
-                sp.service(self.sockets.get_mut::<tcp::Socket>(sp.handle), &self.trace);
+                let s = self.sockets.get_mut::<tcp::Socket>(sp.handle);
+                sp.service(s, &self.trace);
+                // smoltcp counts from the console's last segment even when
+                // nothing is outstanding, and starts afresh only when data
+                // enters an empty transmit buffer. Armed in any other case,
+                // a FIN included, it would reset a connection for having
+                // been idle.
+                s.set_timeout((s.send_queue() > 0).then_some(stall_timeout));
             }
         }
         self.poll_iface();

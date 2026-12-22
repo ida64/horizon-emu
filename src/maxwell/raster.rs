@@ -523,6 +523,24 @@ impl Triangle {
     }
 }
 
+/// The pixels whose sample at `position` (in 1/16 pixel from their corner)
+/// is inside the window rectangle `left, top, right, bottom`, by the rule
+/// [`Triangle::covers_at`] has for the two triangles it is made of: its
+/// edges snapped, a sample on the left or top one inside, one on the right
+/// or bottom one outside.
+pub fn rectangle_pixels([left, top, right, bottom]: [f32; 4], position: [u8; 2]) -> Rect {
+    // The first pixel with its sample on or past `edge`.
+    let [x, y] = position.map(|at| {
+        move |edge: f32| (snap(edge) as f64 / SUBPIXEL - f64::from(at) / 16.0).ceil() as u32
+    });
+    Rect {
+        x0: x(left),
+        y0: y(top),
+        x1: x(right),
+        y1: y(bottom),
+    }
+}
+
 /// The samples alpha to coverage leaves of a fragment whose output 0
 /// alpha is `alpha`: the first round(alpha × n) of the n samples (alpha
 /// clamped to [0, 1], NaN 0) [public: OpenGL 4.6 core, 17.3.1: a mask
@@ -676,7 +694,13 @@ fn shade_quad(
             };
             let incoming = fragment
                 .unwrap_or_else(|| evaluate(&triangle.depth, px as f32 + ox, py as f32 + oy));
-            let incoming = incoming.clamp(depth.clamp.0, depth.clamp.1);
+            // At the precision the buffer stores: what is compared is what
+            // would be written [public: Direct3D 11.3 functional
+            // specification, 17.11 "Depth Comparison": the clamped depth is
+            // converted to the depth buffer's format, then compared].
+            let incoming = depth
+                .format
+                .round_depth(incoming.clamp(depth.clamp.0, depth.clamp.1));
             let texel = band.pixel_mut(tx, ty);
             let stencil = depth.stencil.map(|stencil| {
                 let face = *stencil.face(triangle.front_facing);

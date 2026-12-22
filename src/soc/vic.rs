@@ -867,6 +867,17 @@ enum ChromaPlanes {
 /// edge ones repeated [inference: the VIC's upsampling filter is not
 /// public]. On a full-resolution axis chroma sample `k` is luma sample
 /// `k`'s, and any siting but 0 refuses.
+///
+/// Only the addresses of the planes a format has are used: luma and chroma
+/// U for a semi-planar one (`vic_ceb6_types.h` `PLANE_ID`: `CHROMA` is
+/// `CHROMA_U`), whose V address is not read. Drivers leave that one as it
+/// was: FFmpeg's nvtegra patches (averne, the Tegra X1's VIC under Horizon,
+/// `hwcontext_nvtegra.c` `nvtegra_vic_prepare_cmdbuf`) write as many
+/// addresses as the format has planes, and the methods keep their values
+/// between EXECUTEs, so an NV12 slot can come with the V address of an
+/// earlier fully planar one. Luma may lie at device address 0 (see
+/// [`Surface`]); a chroma address the format uses that is 0, the methods'
+/// initial value, is taken as never set and refuses [assumption].
 #[derive(Clone, Copy, Debug)]
 struct Yuv {
     luma: SamplePlane,
@@ -921,7 +932,7 @@ impl Yuv {
             ChromaLayout::Interleaved { .. } => 2,
             ChromaLayout::Separate => 3,
         };
-        if planes[..used].contains(&0) || planes[used..].iter().any(|&plane| plane != 0) {
+        if planes[1..used].contains(&0) {
             return Err(format!(
                 "{name}: plane addresses {planes:#x?} of a {used}-plane YUV surface"
             ));
@@ -1122,6 +1133,8 @@ fn planar_subsampling(code: u32) -> Option<[u32; 2]> {
 /// full-resolution axis, refuse. grc's encoder input (video
 /// capture on) is NV12 block-linear (2-GOB blocks), 1280×720, chroma 0
 /// horizontally and 1 vertically: the MPEG-2/H.264 default siting.
+///
+/// The plane addresses are taken as for a [`Yuv`] slot.
 #[derive(Clone, Copy, Debug)]
 struct Planar {
     luma: SamplePlane,
@@ -1170,7 +1183,7 @@ impl Planar {
             ChromaLayout::Interleaved { .. } => 2,
             ChromaLayout::Separate => 3,
         };
-        if addresses[..used].contains(&0) {
+        if addresses[1..used].contains(&0) {
             return Err(format!("output: plane addresses {addresses:#x?}"));
         }
         let plane = |address: u32, row_bytes: u32, rows: u32| {

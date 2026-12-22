@@ -1165,6 +1165,166 @@ mod tests {
         events.iter().map(|(code, _)| *code).collect()
     }
 
+    /// PSMs: the console's service search, HID control and HID interrupt.
+    const SDP: u16 = 0x01;
+    const CONTROL: u16 = 0x11;
+    const INTERRUPT: u16 = 0x13;
+
+    /// A console and the controller paired with it, which reconnects by
+    /// itself.
+    struct Paired {
+        link: Link,
+        pro: ProController,
+        controls: Arc<Controls>,
+        now: Duration,
+    }
+
+    impl Paired {
+        fn new() -> Self {
+            let (mut link, (mut pro, controls)) = (unmasked(), pro_with_controls());
+            pro.bond(CONSOLE, [5; 16]).unwrap();
+            run(&mut link, 0x0c1a, &[2], Duration::ZERO, &mut pro);
+            Self {
+                link,
+                pro,
+                controls,
+                now: Duration::ZERO,
+            }
+        }
+
+        /// A button wakes the controller, which pages the console and
+        /// secures the link.
+        fn reconnect(&mut self) {
+            let Self {
+                link,
+                pro,
+                controls,
+                now,
+            } = self;
+            controls.press(crate::soc::joycon::Button::A, true);
+            assert_eq!(codes(&due(link, *now, pro)), [CONNECTION_REQUEST]);
+            controls.press(crate::soc::joycon::Button::A, false);
+            let accept = [&pro.address()[..], &[0]].concat();
+            run(link, 0x0409, &accept, *now, pro);
+            *now += Duration::from_secs(1);
+            assert_eq!(codes(&due(link, *now, pro)), [LINK_KEY_REQUEST]);
+            let key = [&pro.address()[..], &[5; 16]].concat();
+            run(link, 0x040b, &key, *now, pro);
+        }
+
+        /// The console drops the link.
+        fn disconnect(&mut self) {
+            let reason = [HANDLE as u8, 0, REMOTE_USER_TERMINATED];
+            let dropped = run(&mut self.link, 0x0406, &reason, self.now, &mut self.pro);
+            assert_eq!(codes(&dropped), [COMMAND_STATUS, DISCONNECTION_COMPLETE]);
+        }
+
+        /// The PDUs among the packets in `out`, each whole in its packet.
+        fn pdus(mut out: &[u8]) -> Vec<Vec<u8>> {
+            let mut pdus = Vec::new();
+            while !out.is_empty() {
+                out = match out {
+                    [4, _, length, rest @ ..] => &rest[usize::from(*length)..],
+                    [2, _, _, low, high, rest @ ..] => {
+                        let length = usize::from(u16::from_le_bytes([*low, *high]));
+                        pdus.push(rest[..length].to_vec());
+                        &rest[length..]
+                    }
+                    _ => panic!("neither events nor data: {out:02x?}"),
+                };
+            }
+            pdus
+        }
+
+        /// What the controller sends of its own accord by the radio's next
+        /// look.
+        fn look(&mut self) -> Vec<Vec<u8>> {
+            self.now += Duration::from_millis(20);
+            let mut local = Local {
+                address: CONSOLE,
+                simple_pairing: true,
+                random: &mut || 7,
+            };
+            let mut out = Vec::new();
+            self.link
+                .due(self.now, &mut local, Some(&mut self.pro), &mut out)
+                .unwrap();
+            Self::pdus(&out)
+        }
+
+        /// The console sends a signalling command: what the controller
+        /// answers.
+        fn signal(&mut self, code: u8, id: u8, words: &[u16]) -> Result<Vec<Vec<u8>>, Refusal> {
+            let pdu = l2cap::signal(code, id, &l2cap::words(words));
+            let mut out = Vec::new();
+            self.link
+                .acl(HANDLE | 0x2000, &pdu, Some(&mut self.pro), &mut out)?;
+            Ok(Self::pdus(&out))
+        }
+
+        /// The controller asks for `psm`, and for nothing else: its
+        /// request's identifier and its channel.
+        fn asked_for(&mut self, psm: u16) -> (u8, u16) {
+            let sent = self.look();
+            assert_eq!(sent.len(), 1, "{sent:02x?}");
+            let (_, payload) = l2cap::parse_frame(&sent[0]).unwrap();
+            let request = &l2cap::signals(payload).unwrap()[0];
+            assert_eq!(request.code, l2cap::CONNECTION_REQUEST);
+            assert_eq!(l2cap::word(request.data, 0), Some(psm));
+            (request.id, l2cap::word(request.data, 1).unwrap())
+        }
+
+        /// Both sides configure the controller's channel `local`, which
+        /// has just sent its request in `answers`.
+        fn configure(&mut self, local: u16, answers: &[Vec<u8>]) {
+            let (_, payload) = l2cap::parse_frame(answers.last().unwrap()).unwrap();
+            let request = &l2cap::signals(payload).unwrap()[0];
+            assert_eq!(request.code, l2cap::CONFIGURATION_REQUEST);
+            self.signal(l2cap::CONFIGURATION_REQUEST, 1, &[local, 0])
+                .unwrap();
+            self.signal(l2cap::CONFIGURATION_RESPONSE, request.id, &[local, 0, 0])
+                .unwrap();
+        }
+
+        /// The controller asks for `psm`, and gets it on the console's
+        /// channel `remote`: its own.
+        fn accept(&mut self, psm: u16, remote: u16) -> u16 {
+            let (id, local) = self.asked_for(psm);
+            let answers = self
+                .signal(l2cap::CONNECTION_RESPONSE, id, &[remote, local, 0, 0])
+                .unwrap();
+            self.configure(local, &answers);
+            local
+        }
+
+        /// The console opens `psm` from its channel `remote`: the
+        /// controller's.
+        fn open(&mut self, psm: u16, remote: u16) -> u16 {
+            let answers = self
+                .signal(l2cap::CONNECTION_REQUEST, 1, &[psm, remote])
+                .unwrap();
+            let (_, payload) = l2cap::parse_frame(&answers[0]).unwrap();
+            let response = l2cap::signals(payload).unwrap()[0].data;
+            assert_eq!(l2cap::word(response, 2), Some(l2cap::CONNECTION_SUCCESSFUL));
+            let local = l2cap::word(response, 0).unwrap();
+            self.configure(local, &answers);
+            local
+        }
+
+        /// The console closes a channel, which the controller agrees to.
+        fn close(&mut self, local: u16, remote: u16) {
+            let ends = [local, remote];
+            assert_eq!(
+                self.signal(l2cap::DISCONNECTION_REQUEST, 1, &ends),
+                Ok(vec![l2cap::signal(
+                    l2cap::DISCONNECTION_RESPONSE,
+                    1,
+                    &l2cap::words(&ends)
+                )])
+            );
+        }
+    }
+
     #[test]
     fn inquiry_finds_a_syncing_controller_and_its_name() {
         let (mut link, mut pro) = (unmasked(), pro());
@@ -1337,6 +1497,121 @@ mod tests {
         link.acl(0x0123 | 0x2000, &response, Some(&mut pro), &mut out)
             .unwrap();
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn hid_channels_the_console_closes_are_opened_again_at_the_next_reconnection_only() {
+        let nothing: [Vec<u8>; 0] = [];
+        // The interrupt channel closed first, as Bluedroid's HID host does,
+        // or the control channel; then the other, or the link drops with it
+        // still open.
+        for (interrupt_first, both) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let mut console = Paired::new();
+            console.reconnect();
+            let control = (console.accept(CONTROL, 0x70), 0x70);
+            // A service search of the console's own changes nothing.
+            let sdp = console.open(SDP, 0x72);
+            console.close(sdp, 0x72);
+            let interrupt = (console.accept(INTERRUPT, 0x71), 0x71);
+            // The controller says it is there, and has no more to say.
+            assert_eq!(console.look().len(), 1);
+            assert_eq!(console.look(), nothing);
+
+            let (first, second) = match interrupt_first {
+                true => (interrupt, control),
+                false => (control, interrupt),
+            };
+            console.close(first.0, first.1);
+            assert_eq!(console.look(), nothing, "interrupt: {interrupt_first}");
+            if both {
+                console.close(second.0, second.1);
+                assert_eq!(console.look(), nothing, "interrupt: {interrupt_first}");
+            }
+            console.disconnect();
+            assert_eq!(console.look(), nothing);
+
+            console.reconnect();
+            console.accept(CONTROL, 0x73);
+            console.accept(INTERRUPT, 0x74);
+            assert_eq!(console.look().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_console_may_open_the_interrupt_channel_again_and_hears_from_the_controller() {
+        let mut console = Paired::new();
+        console.reconnect();
+        console.accept(CONTROL, 0x70);
+        let interrupt = console.accept(INTERRUPT, 0x71);
+        let first = console.look();
+        assert_eq!(first.len(), 1);
+        console.close(interrupt, 0x71);
+        console.open(INTERRUPT, 0x71);
+        assert_eq!(console.look(), first);
+    }
+
+    #[test]
+    fn a_hid_channel_the_console_refuses_is_asked_for_at_the_next_reconnection_only() {
+        let mut console = Paired::new();
+        for refused in [CONTROL, INTERRUPT] {
+            console.reconnect();
+            if refused == INTERRUPT {
+                console.accept(CONTROL, 0x70);
+            }
+            let (id, local) = console.asked_for(refused);
+            // No resources (4): what Bluedroid's HID host answers in a
+            // state it does not expect the channel in.
+            let answers = console.signal(l2cap::CONNECTION_RESPONSE, id, &[0, local, 4, 0]);
+            assert_eq!(answers, Ok(Vec::new()));
+            assert!(console.look().is_empty());
+            console.disconnect();
+        }
+        console.reconnect();
+        console.accept(CONTROL, 0x70);
+        console.accept(INTERRUPT, 0x71);
+    }
+
+    #[test]
+    fn signals_that_cross_the_closing_of_their_channel_are_ordinary() {
+        let mut console = Paired::new();
+        console.reconnect();
+        // The console closes a channel it has only said is pending.
+        let (id, local) = console.asked_for(CONTROL);
+        let pending = [0x70, local, l2cap::CONNECTION_PENDING, 0];
+        let answers = console.signal(l2cap::CONNECTION_RESPONSE, id, &pending);
+        assert_eq!(answers, Ok(Vec::new()));
+        console.close(local, 0x70);
+        // Answers to what the controller asked before it knew.
+        for (code, words) in [
+            (l2cap::CONNECTION_RESPONSE, &[0x70, local, 0, 0][..]),
+            (l2cap::CONFIGURATION_RESPONSE, &[local, 0, 0]),
+            (l2cap::COMMAND_REJECT, &[l2cap::INVALID_CID, 0x70, local]),
+            (l2cap::COMMAND_REJECT, &[l2cap::INVALID_CID, 0, 0]),
+        ] {
+            assert_eq!(console.signal(code, id, words), Ok(Vec::new()), "{code}");
+        }
+        // Asked twice, the controller agrees twice.
+        console.close(local, 0x70);
+        assert!(console.look().is_empty());
+        // Configuring a channel that is not there crosses nothing.
+        assert!(
+            console
+                .signal(l2cap::CONFIGURATION_REQUEST, 1, &[local, 0])
+                .is_err()
+        );
+
+        // A console that has lost a channel says so when it is configured.
+        console.disconnect();
+        console.reconnect();
+        let (id, local) = console.asked_for(CONTROL);
+        let accepted = [0x70, local, l2cap::CONNECTION_SUCCESSFUL, 0];
+        let answers = console.signal(l2cap::CONNECTION_RESPONSE, id, &accepted);
+        assert_eq!(answers.unwrap().len(), 1);
+        let gone = [l2cap::INVALID_CID, 0x70, local];
+        let answers = console.signal(l2cap::COMMAND_REJECT, id + 1, &gone);
+        assert_eq!(answers, Ok(Vec::new()));
+        assert!(console.look().is_empty());
     }
 
     #[test]

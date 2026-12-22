@@ -41,7 +41,8 @@
 //! A program without jumps (only `EXIT`/`KIL`, possibly guarded, leave
 //! the straight line) is emitted as straight-line code. Any other program
 //! keeps the interpreter's model: a program counter, a per-lane
-//! reconvergence stack (`SSY`/`PBK`/`PCNT` push, `SYNC`/`BRK`/`CONT` pop)
+//! reconvergence stack (`SSY`/`PBK`/`PCNT` push; `SYNC` pops an `SSY`
+//! entry, `BRK` and `CONT` pop down to the innermost entry of their kind)
 //! and a dispatch loop over a `switch` on the program counter whose `case`
 //! labels are the possible jump targets (`flow`); consecutive
 //! instructions fall through from case to case, so one iteration runs a
@@ -91,7 +92,7 @@ use std::fmt::Write;
 use super::Program;
 use super::decode::Op;
 use super::exec::{bit, bits, branch_target, is_branch_to_self, sext};
-use super::header::ShaderType;
+use super::header::{Interpolation, ShaderType};
 use crate::maxwell::texture::format::DepthFormat;
 
 const RZ: u32 = 255;
@@ -187,8 +188,9 @@ pub struct Translated {
     /// so with the sampler's LOD bias).
     pub implicit_lod: Vec<bool>,
     /// Which texture slots are sampled with a depth comparison: the draw
-    /// gives each one's function and filter (after the LOD biases, as
-    /// the bits of a float: function in bits 2:0, bit 3 linear).
+    /// gives each one's function, filters and whether its reference is
+    /// clamped (after the LOD biases, as the bits of a float: `cfg` of
+    /// `compare_sample`).
     pub compare: Vec<bool>,
     /// The constant buffer 1 content the targets of `BRX` (indirect
     /// branches through a jump table there) were taken from; `None` if the
@@ -549,8 +551,8 @@ impl Writer<'_> {
                 "if (depth == 0u || (stack[depth - 1u] >> 30) != 0u) {{ {end} }} depth--; pc = stack[depth] & 0x3fffffffu; break;"
             ),
             Op::Brk | Op::Cont => format!(
-                // BRK and CONT unwind inner SSY entries.
-                "while (depth != 0u && (stack[depth - 1u] >> 30) == 0u) {{ depth--; }} if (depth == 0u || (stack[depth - 1u] >> 30) != {}u) {{ {end} }} depth--; pc = stack[depth] & 0x3fffffffu; break;",
+                // BRK and CONT drop the entries above theirs.
+                "while (depth != 0u && (stack[depth - 1u] >> 30) != {}u) {{ depth--; }} if (depth == 0u) {{ {end} }} depth--; pc = stack[depth] & 0x3fffffffu; break;",
                 kind(inst.op)
             ),
             op => {
@@ -682,10 +684,12 @@ static inline float4 compare_taps(float4 d, float r, uint function) {
 }
 /// A depth comparison as the interpreter samples one
 /// (`texture/filtering.rs` `sample`, `filtered`, `tap`): `cfg` holds the
-/// function (bits 2:0), whether the filter is linear (bit 3) and the mip
-/// filter (bits 5:4: 1 none, 2 nearest, 3 linear); `raw` is the level of
-/// detail before the clamp to `lmin`..`lmax`. Each tap is one texel of
-/// the level, taken at its center, compared, and then weighed.
+/// function (bits 2:0), whether the filter is linear (bit 3), the mip
+/// filter (bits 5:4: 1 none, 2 nearest, 3 linear) and whether the depth is
+/// UNORM, so that the reference is clamped to 0..1, NaN to 0 (bit 6:
+/// `Tic::clamps_reference`); `raw` is the level of detail before the clamp
+/// to `lmin`..`lmax`. Each tap is one texel of the level, taken at its
+/// center, compared, and then weighed.
 #define COMMA ,
 #define COMPARE_FUNCTIONS(TEX, LAYER_PARAMETER, LAYER) \
 static inline float4 compare_level(TEX t, sampler s, float2 uv LAYER_PARAMETER, float r, uint cfg, float lv) { \
@@ -699,6 +703,7 @@ static inline float4 compare_level(TEX t, sampler s, float2 uv LAYER_PARAMETER, 
     return float4(mix(mix(c.x, c.y, f.x), mix(c.z, c.w, f.x), f.y)); \
 } \
 static inline float4 compare_sample(TEX t, sampler s, float2 uv LAYER_PARAMETER, float r, uint cfg, float raw, float lmin, float lmax) { \
+    if ((cfg & 64u) != 0u) { r = sat(r); } \
     const float lod = clamp(raw, lmin, lmax); \
     const uint mip = (cfg >> 4) & 3u; \
     const float lv = mip == 1u ? 0.0f : (mip == 2u ? round(lod) : floor(lod)); \
@@ -801,25 +806,6 @@ static inline uint alpha_coverage(float alpha, uint n) {
     const float a = isnan(alpha) ? 0.0f : clamp(alpha, 0.0f, 1.0f);
     return (1u << uint(rint(a * float(n)))) - 1u;
 }
-/// `unorm_to_f32(v, n)` for n = 16 or 24: v / (2^n - 1) correctly
-/// rounded, which the interpreter's f64 quotient rounded to f32 is (a
-/// double rounding would need 28 equal bits in a row of the quotient,
-/// whose bits repeat v's n bits). Those bits give the 24 significant bits
-/// from v's leading one and the rounding bit from two or three copies of
-/// v, and the bits after them are never all zero (0 < v < 2^n - 1): no tie.
-static inline float unorm_to_float(uint v, uint n) {
-    const uint top = (1u << n) - 1u;
-    if (v == 0u) { return 0.0f; }
-    if (v >= top) { return 1.0f; }
-    const uint copies = n == 16u ? 32u : 24u;
-    const ulong w = n == 16u ? (ulong(v) << 32) | (ulong(v) << 16) | ulong(v) : (ulong(v) << 24) | ulong(v);
-    const uint lead = 31u - clz(v);
-    const uint p = copies + lead;
-    const uint m = uint(w >> (p - 23u)) & 0xffffffu;
-    const uint round = uint(w >> (p - 24u)) & 1u;
-    const int e = int(lead) - 23 - int(n);
-    return float(m + round) * as_type<float>(uint(127 + e) << 23);
-}
 /// `f32_to_unorm(v, n)` for n <= 24: floor(v (2^n - 1) + 1/2) of v clamped
 /// to [0, 1] (NaN 0), exactly, as the interpreter's f64 arithmetic.
 static inline uint float_to_unorm(float v, uint n) {
@@ -902,11 +888,11 @@ impl Translated {
     /// pixel by primitive), and buffer 23 holds the depth test as three
     /// words: the comparison (numbered as the alpha test's) and the clamp
     /// range (two f32). The fragment depth (the program's depth output if
-    /// it has one, else the depth plane at the pixel center), clamped, is
-    /// compared with the stored depth as `raster::shade_quad` does, after
-    /// the alpha test; a failing fragment is discarded, a passing one
-    /// stores its depth with the format's encoding when `write`, other
-    /// bits kept.
+    /// it has one, else the depth plane at the pixel center), clamped and
+    /// brought to the format's precision, is compared with the stored
+    /// depth as `raster::shade_quad` does, after the alpha test; a failing
+    /// fragment is discarded, a passing one stores that depth when
+    /// `write`, other bits kept.
     ///
     /// With `stencil`, buffer 25 holds the stencil test as two faces
     /// (front, then back) of seven words: the operations on stencil
@@ -954,49 +940,55 @@ impl Translated {
         if let Some(vertex) = native {
             s.push_str(&vertex.source);
         }
-        // The depth attachment's words, how its depth is read (from `zin`)
-        // and written (into `w`, the word being updated)
-        // (`DepthFormat::read_depth`, `write_depth`), and how its stencil
-        // is read and written (`s`) (`read_stencil`, `write_stencil`).
+        // The depth attachment's words, how the incoming depth `z` is
+        // brought to its precision (a UNORM one to its code, which an f32
+        // holds exactly and which orders as the depth does), how the
+        // depth it is compared with is read (from `zin`) and how it is
+        // written (into `w`, the word being updated)
+        // (`DepthFormat::round_depth`, `read_depth`, `write_depth`), and
+        // how its stencil is read and written (`s`) (`read_stencil`,
+        // `write_stencil`).
         let mandated = depth.is_some_and(|stage| stage.early);
+        let unorm16 = " z = float(float_to_unorm(z, 16u));";
+        let unorm24 = " z = float(float_to_unorm(z, 24u));";
         let formats = depth.map(|stage| match stage.format {
-            DepthFormat::Z32Float => ("uint", "as_type<float>(zin)", "as_type<uint>(z)", None),
+            DepthFormat::Z32Float => ("uint", "", "as_type<float>(zin)", "as_type<uint>(z)", None),
             DepthFormat::Z32FloatX24S8 => (
                 "uint2",
+                "",
                 "as_type<float>(zin.x)",
                 "uint2(as_type<uint>(z), w.y)",
                 Some(("(zin.y & 0xffu)", "uint2(w.x, (w.y & 0xffffff00u) | s)")),
             ),
-            DepthFormat::Z16Unorm => (
-                "uint",
-                "unorm_to_float(zin & 0xffffu, 16u)",
-                "float_to_unorm(z, 16u)",
-                None,
-            ),
+            DepthFormat::Z16Unorm => ("uint", unorm16, "float(zin & 0xffffu)", "uint(z)", None),
             DepthFormat::Z24S8 => (
                 "uint",
-                "unorm_to_float(zin >> 8, 24u)",
-                "(w & 0xffu) | (float_to_unorm(z, 24u) << 8)",
+                unorm24,
+                "float(zin >> 8)",
+                "(w & 0xffu) | (uint(z) << 8)",
                 Some(("(zin & 0xffu)", "(w & 0xffffff00u) | s")),
             ),
             DepthFormat::X8Z24 => (
                 "uint",
-                "unorm_to_float(zin & 0xffffffu, 24u)",
-                "(w & 0xff000000u) | float_to_unorm(z, 24u)",
+                unorm24,
+                "float(zin & 0xffffffu)",
+                "(w & 0xff000000u) | uint(z)",
                 None,
             ),
             DepthFormat::S8Z24 => (
                 "uint",
-                "unorm_to_float(zin & 0xffffffu, 24u)",
-                "(w & 0xff000000u) | float_to_unorm(z, 24u)",
+                unorm24,
+                "float(zin & 0xffffffu)",
+                "(w & 0xff000000u) | uint(z)",
                 Some(("(zin >> 24)", "(w & 0xffffffu) | (s << 24)")),
             ),
         });
         let depth = depth
             .zip(formats)
-            .map(|(stage, (words, read, write, stencil))| {
+            .map(|(stage, (words, round, read, write, stencil))| {
                 (
                     words,
+                    round,
                     read,
                     stage.write.then_some(write),
                     stencil.filter(|_| stage.stencil),
@@ -1067,7 +1059,7 @@ impl Translated {
         if alpha_test {
             parameters.push("constant uint* alpha_test [[buffer(22)]]".to_string());
         }
-        if let Some((words, _, _, stencil)) = depth {
+        if let Some((words, _, _, _, stencil)) = depth {
             parameters.push("constant uint* depth_test [[buffer(23)]]".to_string());
             parameters.push(format!("{words} zin [[color({})]]", outputs.len()));
             if stencil.is_some() {
@@ -1082,7 +1074,7 @@ impl Translated {
         // depth update: it is held rather than discarded, and writes the
         // colors the targets hold (no target blends then: `metal`).
         let held = mandated
-            && depth.is_some_and(|(_, _, write, _)| write.is_some())
+            && depth.is_some_and(|(_, _, _, write, _)| write.is_some())
             && (self.kills
                 || alpha_test
                 || multisample.is_some_and(|stage| stage.alpha_to_coverage));
@@ -1139,20 +1131,39 @@ impl Translated {
                 "    const float zslope = max(fabs(dfdx(in.depth)), fabs(dfdy(in.depth)));"
             );
         }
-        // IPA{k} and IPAC{k}: plane k at the center and at the centroid.
+        // IPA{k} and IPAC{k}: the bits of plane k at the center and at the
+        // centroid. A flat input is its plane's base read as a word: it
+        // may be an integer, and the sum would flush one that is a
+        // subnormal as a float and lose the bits of one that is a NaN.
         for (k, &word) in self.ipa_words.iter().enumerate() {
+            let flat = program.header.ps_interpolation(word as usize) == Interpolation::Flat;
             let (center, centroid) = match native {
                 Some(vertex) => {
                     let value = vertex.varying(word, k);
                     (value.clone(), value)
                 }
+                None if flat => {
+                    let value =
+                        format!("((const device uint*)planes)[(plane_base + {k}u) * 3u + 2u]");
+                    (value.clone(), value)
+                }
                 None => (
-                    format!("plane(planes, plane_base + {k}u, px, py)"),
-                    format!("plane(planes, plane_base + {k}u, cpx, cpy)"),
+                    format!("as_type<uint>(plane(planes, plane_base + {k}u, px, py))"),
+                    format!("as_type<uint>(plane(planes, plane_base + {k}u, cpx, cpy))"),
                 ),
             };
             let _ = writeln!(s, "#define IPA{k} {center}\n#define IPAC{k} {centroid}");
         }
+        // FACING: a[0x3fc], all ones for a front-facing primitive, else 0.
+        let _ = writeln!(
+            s,
+            "#define FACING ({} ? 0xffffffffu : 0u)",
+            if native.is_some() {
+                "front"
+            } else {
+                "((uint(tri[6]) >> 3u) & 1u) == 0u"
+            }
+        );
         // CMP_CFG(i), CMP_MIN(i), CMP_MAX(i): the depth comparison of
         // texture slot i and its range of levels.
         let n = self.textures.len();
@@ -1212,13 +1223,13 @@ impl Translated {
         // (`texture.rs`), which the interpreter, testing after the
         // program, refuses.
         let _ = writeln!(s, "    bool early_passed = true; (void)early_passed;");
-        if let Some((_, read, _, None)) = depth
+        if let Some((_, round, read, _, None)) = depth
             && (mandated || (depth_register.is_none() && !self.stores))
             && (multisample.is_none() || native.is_some())
         {
             let _ = writeln!(
                 s,
-                "    {{ float z = {plane_depth};\n      const float lo = as_type<float>(depth_test[1]); const float hi = as_type<float>(depth_test[2]);\n      z = z < lo ? lo : (z > hi ? hi : z);\n      early_passed = compare(depth_test[0], z, {read});{}\n      uint alive = (({live}) && early_passed) ? 1u : 0u;\n      alive |= quad_shuffle_xor(alive, 1u); alive |= quad_shuffle_xor(alive, 2u);\n      if (alive == 0u) {{ discard_fragment(); Output none = {{}}; return none; }} }}",
+                "    {{ float z = {plane_depth};\n      const float lo = as_type<float>(depth_test[1]); const float hi = as_type<float>(depth_test[2]);\n      z = z < lo ? lo : (z > hi ? hi : z);{round}\n      early_passed = compare(depth_test[0], z, {read});{}\n      uint alive = (({live}) && early_passed) ? 1u : 0u;\n      alive |= quad_shuffle_xor(alive, 1u); alive |= quad_shuffle_xor(alive, 2u);\n      if (alive == 0u) {{ discard_fragment(); Output none = {{}}; return none; }} }}",
                 // With the tests mandated first, a fragment passing them
                 // is counted whatever the program does with it.
                 if mandated && zpass {
@@ -1244,7 +1255,7 @@ impl Translated {
         }
         let _ = writeln!(
             s,
-            "#undef GM_LIVE\n#undef CMP_CFG\n#undef CMP_MIN\n#undef CMP_MAX\n#undef TQ"
+            "#undef GM_LIVE\n#undef FACING\n#undef CMP_CFG\n#undef CMP_MIN\n#undef CMP_MAX\n#undef TQ"
         );
         if !self.globals.is_empty() {
             let _ = writeln!(s, "#undef GM\n#undef GT");
@@ -1295,14 +1306,14 @@ impl Translated {
             );
         }
         let _ = writeln!(s, "    Output out;");
-        if let Some((words, read, write, stencil)) = depth {
+        if let Some((words, round, read, write, stencil)) = depth {
             let incoming = match depth_register {
                 Some(register) if !mandated => format!("as_type<float>(r{register})"),
                 _ => plane_depth.to_string(),
             };
             let _ = writeln!(
                 s,
-                "    {{ float z = {incoming};\n      const float lo = as_type<float>(depth_test[1]); const float hi = as_type<float>(depth_test[2]);\n      z = z < lo ? lo : (z > hi ? hi : z);\n      {words} w = zin;"
+                "    {{ float z = {incoming};\n      const float lo = as_type<float>(depth_test[1]); const float hi = as_type<float>(depth_test[2]);\n      z = z < lo ? lo : (z > hi ? hi : z);{round}\n      {words} w = zin;"
             );
             match stencil {
                 Some((read_stencil, write_stencil)) => {

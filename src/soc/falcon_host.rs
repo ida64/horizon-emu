@@ -220,6 +220,11 @@ impl<E: Engine> MmioDevice for HostFalcon<E> {
 /// Saves the boot interface registers and the firmware loaded into IMEM
 /// and DMEM, and with them the [`Engine`]'s own state.
 impl<E: Engine> Snapshot for HostFalcon<E> {
+    /// The boot interface does nothing on its own; the engine may.
+    fn quiesce(&self) -> Result<(), SnapshotError> {
+        self.engine.quiesce()
+    }
+
     fn save(&self) -> Result<Vec<u8>, SnapshotError> {
         let host = encode(&*self.state.lock().unwrap())?;
         encode(&(host, self.engine.save()?))

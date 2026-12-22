@@ -159,7 +159,6 @@ impl Renderer {
         format: Content,
         stale: &[usize],
     ) -> Result<bool, Unmodeled> {
-        use std::sync::atomic::Ordering;
         let target = extent(&surface);
         let (Some(to), Some(raw), Some(pixel_format)) = (
             layout_words(&surface),
@@ -209,7 +208,7 @@ impl Renderer {
                     || pending
                         .regions
                         .iter()
-                        .any(|(key, _, _)| overlap(super::global_extent(*key), target))
+                        .any(|(key, _)| overlap(super::global_extent(*key), target))
                     || pending
                         .reports
                         .iter()
@@ -220,7 +219,7 @@ impl Renderer {
             }
             sources
         };
-        if !self.write_back_later(memory, writes, stale)? {
+        if !self.write_back_later(memory, stale)? {
             return Ok(false);
         }
         // A target held on demand whose memory has a new owner is
@@ -242,9 +241,10 @@ impl Renderer {
             x1: surface.width,
             y1: surface.height,
         };
-        self.writing_back.store(true, Ordering::Relaxed);
-        let window = Window::load(memory, surface, texels);
-        self.writing_back.store(false, Ordering::Relaxed);
+        let (mark, window) = self.unchecked(|| {
+            let mark = memory.watch(target.0, (target.1 - target.0) as usize);
+            (mark, Window::load(memory, surface, texels))
+        });
         let mut window = window?;
         let mut state = self.state.lock().unwrap();
         let full = Samples::SINGLE.pixels(&surface);
@@ -310,21 +310,24 @@ impl Renderer {
         });
         state.versions += 1;
         let version = state.versions;
+        let (start, end) = target;
+        writes.record(start, end - start);
         state.residents.push(Resident {
             surface,
             format,
             log2: [0, 0],
             texture,
             mirror: window,
+            ends: None,
             dirty: Some(full),
             pending: 0,
-            stamp: None,
+            // Until the residents' write-backs land there, which `finish`
+            // sees to.
+            stamp: Some(writes.stamp().watched(mark)),
             used: 0,
             version,
             guard: None,
         });
-        let (start, end) = target;
-        writes.record(start, end - start);
         self.dirtied(true);
         Ok(true)
     }

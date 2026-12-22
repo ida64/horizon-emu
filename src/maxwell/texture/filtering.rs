@@ -1,9 +1,27 @@
 //! Filtering follows [public: OpenGL 4.6 §8.14-8.24; NVIDIA clb197tex.h TEXSAMP].
-//! Depth comparison occurs at each tap before interpolation. Gather order is
-//! (lower-left, lower-right, upper-right, upper-left) in increasing texture Y
-//! [public: GLSL 4.60 textureGather].
-use super::{Level, Texture, Tic, Tsc, Unmodeled, unsupported};
+//! Depth comparison occurs at each tap before interpolation, with the
+//! reference clamped where the depth is UNORM ([`Tic::clamps_reference`]).
+//! Gather order is (lower-left, lower-right, upper-right, upper-left) in
+//! increasing texture Y [public: GLSL 4.60 textureGather].
+use super::{ComponentType, Level, Texture, Tic, Tsc, Unmodeled, unsupported};
 use crate::maxwell::sampling::{FetchRequest, GatherRequest, Lod, Query, SampleRequest, Target};
+
+impl Tic {
+    /// Whether a depth comparison clamps its reference to 0..1 first: the
+    /// component compared, which the swizzle puts in red, is UNORM
+    /// [public: OpenGL 4.6 §8.23.1; Vulkan "Depth Compare Operation"].
+    /// Float depth is compared with the reference as it is. A NaN clamps
+    /// to 0 [assumption: D3D11.3 §22.4.19 converts the reference as the
+    /// depth test converts z, and NaN to UNORM is 0, §3.2.3.6].
+    pub fn clamps_reference(&self) -> bool {
+        let source = self.swizzle[0];
+        (2..=5).contains(&source)
+            && matches!(
+                self.types[usize::from(source - 2)],
+                ComponentType::Unorm | ComponentType::UnormForceFp16
+            )
+    }
+}
 
 impl Texture {
     /// The instruction's target must be the texture's; arrayness may
@@ -154,13 +172,14 @@ impl Texture {
         } else {
             lod.floor() as u32
         };
+        let reference = self.reference(request.compare);
         let a = self.filtered(
             tsc,
             coords,
             layer,
             self.tic.base_level + level,
             request.offset,
-            request.compare,
+            reference,
             linear,
         )?;
         if tsc.mip_filter != 3 || lod.fract() == 0. || integer {
@@ -172,10 +191,24 @@ impl Texture {
             layer,
             (self.tic.base_level + level + 1).min(self.tic.max_level),
             request.offset,
-            request.compare,
+            reference,
             linear,
         )?;
         Ok(std::array::from_fn(|i| a[i] + (b[i] - a[i]) * lod.fract()))
+    }
+
+    /// The reference the taps of a depth comparison are compared with
+    /// ([`Tic::clamps_reference`]).
+    fn reference(&self, compare: Option<f32>) -> Option<f32> {
+        compare.map(|r| {
+            if !self.tic.clamps_reference() {
+                r
+            } else if r.is_nan() {
+                0.
+            } else {
+                r.clamp(0., 1.)
+            }
+        })
     }
 
     /// TIC MIN_LOD_CLAMP is the minimum resident mip. It applies after
@@ -369,9 +402,10 @@ impl Texture {
             }
             p[i] = (c - 0.5).floor() as i64 + i64::from(request.offset[i]);
         }
+        let reference = self.reference(request.compare);
         let mut result = [0.; 4];
         for (i, (x, y)) in [(0, 1), (1, 1), (1, 0), (0, 0)].into_iter().enumerate() {
-            result[i] = self.tap(tsc, m, [p[0] + x, p[1] + y, 0], layer, request.compare)?
+            result[i] = self.tap(tsc, m, [p[0] + x, p[1] + y, 0], layer, reference)?
                 [request.component as usize];
         }
         Ok(result)

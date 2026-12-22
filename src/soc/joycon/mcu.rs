@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::soc::ntag::Ntag215;
+use crate::soc::ntag::{Ntag215, amiibo_password};
 
 /// Bytes of a request (the output report's MCU part) and of an answer
 /// (the input report's), and of the answer to subcommand `0x21`.
@@ -387,9 +387,10 @@ impl Mcu {
     ///
     /// \[assumption\] The processor writes the runs page by page with
     /// WRITE and then page 4; that it first authenticates with the
-    /// password amiibo writers derive from the serial number when the tag
-    /// guards those pages, and nothing else about what its firmware does,
-    /// is taken from public amiibo tools. The 7 bytes are not interpreted.
+    /// password amiibo writers derive from the serial number
+    /// ([`amiibo_password`]) when the tag guards those pages, and nothing
+    /// else about what its firmware does, is taken from public amiibo
+    /// tools. The 7 bytes are not interpreted.
     fn write(&mut self, command: &[u8], tag: &mut Ntag215) -> Result<(), String> {
         let refuse = || format!("an NTAG write of {command:02x?}");
         let (header, mut runs) = command.split_at_checked(22).ok_or_else(refuse)?;
@@ -434,15 +435,8 @@ impl Mcu {
         writes.push((4, vec![p0, p1, p2, p3]));
         let auth0 = tag.dump()[0x83 * 4 + 3];
         if writes.iter().any(|(page, _)| *page >= usize::from(auth0)) {
-            let uid = tag.uid();
-            let password = [
-                0xAA ^ uid[1] ^ uid[3],
-                0x55 ^ uid[2] ^ uid[4],
-                0xAA ^ uid[3] ^ uid[5],
-                0x55 ^ uid[4] ^ uid[6],
-            ];
             let mut frame = vec![0x1B];
-            frame.extend(password);
+            frame.extend(amiibo_password(tag.uid()));
             tag.command(&frame)
                 .map_err(|nak| format!("the tag refused the amiibo password: {nak:?}"))?;
         }
@@ -706,13 +700,17 @@ mod tests {
         assert_eq!(answer[7], READ_DONE);
     }
 
-    #[test]
-    fn a_write_is_taken_packet_by_packet_and_ends_written() {
-        let mut mcu = nfc_mode();
-        let mut tag = Some(ntag::tests::blank(UID));
+    /// Finds `tag` and writes `page_4` and `runs` (each a first page and
+    /// its bytes) to it as the console does.
+    fn write_tag(
+        mcu: &mut Mcu,
+        tag: &mut Option<Ntag215>,
+        page_4: [u8; 4],
+        runs: &[(u8, Vec<u8>)],
+    ) {
         mcu.request(
             &nfc(START_POLLING, 0, 0, LAST, &[0; 5]),
-            &mut tag,
+            tag,
             Duration::ZERO,
         )
         .unwrap();
@@ -720,15 +718,18 @@ mod tests {
         let mut command = vec![0xD0, 0x07];
         command.extend(UID);
         command.extend([0x01, 0x00, 0x01, 0x04, 0xFF, 0xFF, 0xFF, 0xFF]);
-        command.extend([0xA5, 0x00, 0x01, 0x00, 1]);
-        command.extend([0x20, 0x08]);
-        command.extend(1..=8);
+        command.extend(page_4);
+        command.push(runs.len() as u8);
+        for (page, bytes) in runs {
+            command.extend([*page, bytes.len() as u8]);
+            command.extend(bytes);
+        }
         for (index, chunk) in command.chunks(31).enumerate() {
             let last = (index + 1) * 31 >= command.len();
             let flags = if last { LAST } else { 0 };
             mcu.request(
                 &nfc(WRITE_NTAG, index as u8 + 1, 0, flags, chunk),
-                &mut tag,
+                tag,
                 Duration::ZERO,
             )
             .unwrap();
@@ -739,6 +740,14 @@ mod tests {
                 assert_eq!(answer[7], WRITE_DONE);
             }
         }
+    }
+
+    #[test]
+    fn a_write_is_taken_packet_by_packet_and_ends_written() {
+        let mut mcu = nfc_mode();
+        let mut tag = Some(ntag::tests::blank(UID));
+        let runs = [(0x20, (1..=8).collect())];
+        write_tag(&mut mcu, &mut tag, [0xA5, 0x00, 0x01, 0x00], &runs);
         let memory = tag.unwrap().dump().to_vec();
         assert_eq!(memory[16..20], [0xA5, 0x00, 0x01, 0x00]);
         assert_eq!(memory[0x80..0x88], [1, 2, 3, 4, 5, 6, 7, 8]);
@@ -746,5 +755,34 @@ mod tests {
         let mut tag = Some(ntag::tests::blank(UID));
         let packet = nfc(WRITE_NTAG, 3, 0, 0, &[0; 31]);
         assert!(mcu.request(&packet, &mut tag, Duration::ZERO).is_err());
+    }
+
+    /// The dump of an amiibo guards every page the console writes with a
+    /// password it does not hold. Written with it, the file is still such
+    /// a dump, which the next machine writes to as well.
+    #[test]
+    fn a_write_to_an_amiibo_dumped_without_its_password_is_saved() {
+        let mut dump = ntag::tests::amiibo_dump(UID);
+        assert_eq!(dump[0x83 * 4 + 3], 4);
+        assert_eq!(dump[0x85 * 4..], [0; 8]);
+        let path =
+            std::env::temp_dir().join(format!("horizon-emu-amiibo-{}.bin", std::process::id()));
+        std::fs::write(&path, &dump).unwrap();
+        for count in 1..=2 {
+            let mut tag = Some(Ntag215::load(&path, true).unwrap());
+            // All of the pages an amiibo leaves writable.
+            let page_4 = [0xA5, 0x00, count, 0x00];
+            let runs = [(0x05, 0x20), (0x20, 0xF0), (0x5C, 0x98)]
+                .map(|(page, length)| (page, (0..length).map(|n: u8| n ^ count).collect()));
+            write_tag(&mut nfc_mode(), &mut tag, page_4, &runs);
+            dump[16..20].copy_from_slice(&page_4);
+            for (page, bytes) in &runs {
+                let at = usize::from(*page) * 4;
+                dump[at..at + bytes.len()].copy_from_slice(bytes);
+            }
+            assert_eq!(tag.unwrap().dump(), dump);
+            assert_eq!(std::fs::read(&path).unwrap(), dump);
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }

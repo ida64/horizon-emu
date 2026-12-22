@@ -94,6 +94,7 @@ impl<const L: usize> Machine<'_, L> {
             | Op::PopcR
             | Op::FloR
             | Op::ImulR
+            | Op::ImadR
             | Op::R2pR
             | Op::P2rR
             | Op::Psetp => Form::R,
@@ -107,6 +108,7 @@ impl<const L: usize> Machine<'_, L> {
             | Op::PopcI
             | Op::FloI
             | Op::ImulI
+            | Op::ImadI
             | Op::R2pI
             | Op::P2rI => Form::I,
             Op::BfeC
@@ -120,9 +122,12 @@ impl<const L: usize> Machine<'_, L> {
             | Op::PopcC
             | Op::FloC
             | Op::ImulC
+            | Op::ImadC
             | Op::R2pC
             | Op::P2rC => Form::C,
-            Op::BfiRc | Op::XmadRc | Op::IcmpRc | Op::FcmpRc | Op::LeaHiC => Form::Rc,
+            Op::BfiRc | Op::XmadRc | Op::ImadRc | Op::IcmpRc | Op::FcmpRc | Op::LeaHiC => {
+                Form::Rc
+            }
             Op::FcmpI => Form::F,
             Op::LeaR | Op::LeaHiR => Form::R,
             Op::LeaI => Form::I,
@@ -331,6 +336,34 @@ impl<const L: usize> Machine<'_, L> {
                     } else {
                         ((u64::from(a) * u64::from(b)) >> 32) as u32
                     }
+                }
+                // `IMAD`: A times B plus C; with HI (bit 54) the high 32
+                // bits of the 64-bit product, A signed with bit 48 and B
+                // with bit 53, plus C. Bit 51 negates the product, bit
+                // 52 C [public: Mesa NAK `sm50.rs` `OpIMad`, envytools
+                // `gm107.c` "imad"]. Both together may stand for a plus
+                // one, as in `IADD`, and are refused.
+                Op::ImadR | Op::ImadI | Op::ImadC | Op::ImadRc => {
+                    m.require(!cc, "condition code write")?;
+                    m.require(!bit(w, 49), "X")?;
+                    m.require(!bit(w, 50), "SAT")?;
+                    let (high, negate, negate_c) = (bit(w, 54), bit(w, 51), bit(w, 52));
+                    m.require(!(negate && (high || negate_c)), "negated product with HI or -C")?;
+                    let wide = |v: u32, signed: bool| {
+                        if signed {
+                            i64::from(v as i32) as u64
+                        } else {
+                            u64::from(v)
+                        }
+                    };
+                    let product = if high {
+                        (wide(a, bit(w, 48)).wrapping_mul(wide(b, bit(w, 53))) >> 32) as u32
+                    } else if negate {
+                        a.wrapping_mul(b).wrapping_neg()
+                    } else {
+                        a.wrapping_mul(b)
+                    };
+                    product.wrapping_add(if negate_c { c.wrapping_neg() } else { c })
                 }
                 // `LEA`: B plus A shifted left by the scale (bits 43:39),
                 // A negated first with bit 45. `LEA.HI`: the base (B, or

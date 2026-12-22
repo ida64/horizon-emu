@@ -1584,7 +1584,8 @@ fn boot(
     let power_up = |image: Option<KernelImage>, first: bool| -> Result<Machine, String> {
         let [boot0, boot1] = emmc_boot.map(|path| path.map(open_image).transpose());
         let user = emmc_user.map(open_image).transpose()?;
-        let (overlay, replaced) = homebrew.overlay(user.as_ref().map(|user| &user.file), &keys)?;
+        let (overlay, mut changed) =
+            homebrew.overlay(user.as_ref().map(|user| &user.file), &keys)?;
         let emmc = user
             .map(|user| {
                 Ok::<_, String>(EmmcImages {
@@ -1611,9 +1612,12 @@ fn boot(
                         .map_err(|error| format!("{path}: {error}"))?,
                 )
             }
-            None => homebrew.sd_card()?,
+            None => {
+                let (card, patched) = homebrew.sd_card()?;
+                changed.extend(patched);
+                card
+            }
         };
-        let mut changed = replaced;
         let firmware = match &kernel {
             Some(path) => {
                 let mut image = match image {

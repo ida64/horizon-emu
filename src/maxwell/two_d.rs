@@ -4,15 +4,25 @@
 //! Methods and fields [public: NVIDIA open-gpu-doc
 //! `classes/twod/cl902d.h`]. The blit is triggered by
 //! `PIXELS_FROM_MEMORY_SRC_Y0_INT` (0x8DC), the last method of the block.
-//! Destination pixel `i` samples
-//! the source at `src_x0 + (i + 0.5) * du_dx` with `ORIGIN_CENTER` and at
-//! `src_x0 + i * du_dx` with `ORIGIN_CORNER` (with CORNER the API adds
-//! half a step itself); `src_x0`,
-//! `du_dx` and their y counterparts are 32.32 fixed point.
+//! Destination pixel `i` samples the source at `src_x0 + i * du_dx`, the
+//! whole coordinate `n` being the corner of texel `n` with `ORIGIN_CORNER`
+//! and its centre with `ORIGIN_CENTER`; `src_x0`, `du_dx` and their y
+//! counterparts are 32.32 fixed point. Neither origin adds a part of the
+//! step: a blit that is to sample the middle of the texels each pixel
+//! covers says so in `src_x0`.
+//! \[inference: the header only names the origins; read this way, the
+//! blits of the open drivers do what they are for. To resolve `s` samples
+//! across a pixel, deko3d (`dkCmdBufResolveImage`) has `src_x0`
+//! `(s - 1) / 2` with CENTER and Mesa's nouveau (`nvc0_blit_eng2d`) `s / 2`
+//! with CORNER, both with `du_dx` `s` and bilinear filtering: the middle of
+//! the pixel's samples. To mirror `w` texels 1:1, nouveau has `w - 1` with
+//! CENTER and `du_dx` -1. If CENTER added half a step, deko3d's resolve
+//! would take one sample of each pixel, and nouveau's mirrored blit would
+//! be one texel off.\]
 //!
-//! On a channel that renders with Metal, a blit that only moves texels'
-//! bytes from a surface the renderer holds runs on the GPU
-//! ([`super::metal::blit`]), from the columns and rows worked out here.
+//! On a channel that renders with Metal, a blit between surfaces of one
+//! UNORM format ([`keeps_bits`]), from one the renderer holds, runs on the
+//! GPU ([`super::metal::blit`]), from the columns and rows worked out here.
 
 use std::sync::LazyLock;
 
@@ -243,7 +253,7 @@ impl TwoD {
         let v0 = to_f64(self.fixed(SET_PIXELS_FROM_MEMORY_SRC_Y0_FRAC));
         let offset = if corner { 0.0 } else { 0.5 };
         let position = |i: u32, start: u32, origin: f64, step: f64| {
-            origin + (f64::from(i - start) + offset) * step
+            origin + f64::from(i - start) * step + offset
         };
         // Source rows and columns the blit can touch.
         let span = |a: f64, b: f64, limit: u32| {
@@ -285,21 +295,21 @@ impl TwoD {
             bilinear,
             span_width: (sx1 - sx0) as usize,
         };
-        // A blit that moves bytes, from a surface Metal holds: on the GPU,
-        // with no look at either surface's memory.
+        // Between texels of one UNORM format, from a surface Metal holds:
+        // on the GPU, with no look at either surface's memory.
         if let Some(metal) = &hooks.metal
-            && sampling.moves_bytes(source_format, destination_format)
+            && source_format == destination_format
+            && blits_on_metal(source_format)
         {
-            let texels = |taps: &[Tap], low: u32| -> Vec<u32> {
-                taps.iter().map(|tap| low + tap.first as u32).collect()
-            };
             let blit = Blit {
                 source,
                 destination,
                 format: source_format,
                 rect,
-                columns: &texels(&sampling.columns, sx0),
-                rows: &texels(&sampling.rows, sy0),
+                loaded,
+                columns: &sampling.columns,
+                rows: &sampling.rows,
+                filtered: !sampling.point(source_format),
             };
             if metal.blit(memory, &hooks.writes, &blit)? {
                 return Ok(());
@@ -328,20 +338,21 @@ impl TwoD {
 /// Where one destination column (or row) samples the loaded source: the
 /// texel at or before the sample point and the one after it, each clamped
 /// to the loaded texels and counted from their first, and the weight of the
-/// second. Nearest sampling takes `first` alone.
+/// second. Nearest sampling takes `first` alone. The Metal blit kernel
+/// reads taps as they are laid out here ([`super::metal::blit`]).
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
-struct Tap {
-    first: usize,
-    second: usize,
+pub struct Tap {
+    first: u32,
+    second: u32,
     weight: f32,
 }
 
 impl Tap {
     /// The texels around source `position` (pixel centres at `n + 0.5`),
     /// the loaded ones being `low..high`.
-    fn new(position: f64, bilinear: bool, low: u32, high: u32) -> Tap {
-        let clamp =
-            |i: i64| (i.clamp(i64::from(low), i64::from(high) - 1) - i64::from(low)) as usize;
+    pub(super) fn new(position: f64, bilinear: bool, low: u32, high: u32) -> Tap {
+        let clamp = |i: i64| (i.clamp(i64::from(low), i64::from(high) - 1) - i64::from(low)) as u32;
         if bilinear {
             let below = position - 0.5;
             let first = below.floor();
@@ -427,10 +438,10 @@ fn resample(
                 .iter()
                 .zip(band.chunks_exact_mut(row_bytes))
             {
-                let line = &texels[row.first * span_bytes..][..span_bytes];
+                let line = &texels[row.first as usize * span_bytes..][..span_bytes];
                 let columns = sampling.columns.iter();
                 for (column, out) in columns.zip(out.chunks_exact_mut(destination_bpp)) {
-                    let texel = &line[column.first * source_bpp..][..source_bpp];
+                    let texel = &line[column.first as usize * source_bpp..][..source_bpp];
                     encode.write(decode.read(texel), out);
                 }
             }
@@ -450,12 +461,13 @@ fn resample(
             .iter()
             .zip(band.chunks_exact_mut(row_bytes))
         {
-            let top = &decoded[row.first * span_width..][..span_width];
-            let bottom = &decoded[row.second * span_width..][..span_width];
+            let top = &decoded[row.first as usize * span_width..][..span_width];
+            let bottom = &decoded[row.second as usize * span_width..][..span_width];
             let columns = sampling.columns.iter();
             for (column, out) in columns.zip(out.chunks_exact_mut(destination_bpp)) {
-                let (a, b) = (top[column.first], top[column.second]);
-                let (c, d) = (bottom[column.first], bottom[column.second]);
+                let (first, second) = (column.first as usize, column.second as usize);
+                let (a, b) = (top[first], top[second]);
+                let (c, d) = (bottom[first], bottom[second]);
                 let (wu, wv) = (column.weight, row.weight);
                 let value = std::array::from_fn(|k| {
                     let top = a[k] + (b[k] - a[k]) * wu;
@@ -482,13 +494,13 @@ fn gather<const N: usize>(texels: &[u8], sampling: &Sampling, pixels: &mut [u8])
             .iter()
             .zip(band.chunks_exact_mut(row_bytes))
         {
-            let line = &texels[row.first * span_bytes..][..span_bytes];
+            let line = &texels[row.first as usize * span_bytes..][..span_bytes];
             if consecutive {
-                out.copy_from_slice(&line[columns[0].first * N..][..row_bytes]);
+                out.copy_from_slice(&line[columns[0].first as usize * N..][..row_bytes]);
                 continue;
             }
             for (column, out) in columns.iter().zip(out.chunks_exact_mut(N)) {
-                let texel: &[u8; N] = line[column.first * N..][..N].try_into().unwrap();
+                let texel: &[u8; N] = line[column.first as usize * N..][..N].try_into().unwrap();
                 *<&mut [u8; N]>::try_from(out).unwrap() = *texel;
             }
         }
@@ -538,6 +550,17 @@ fn keeps_bits(format: ColorFormat) -> bool {
             | R8Unorm
             | A8Unorm
     )
+}
+
+/// Whether the Metal blit kernel converts texels of the format as
+/// [`Codec`] does: the formats that keep bits, and those with an `X8` byte,
+/// which it sets to ones.
+fn blits_on_metal(format: ColorFormat) -> bool {
+    let fourth = match Codec::new(format) {
+        Codec::Unorm8 { fourth, .. } => Some(fourth),
+        Codec::Other(_) => None,
+    };
+    keeps_bits(format) || matches!(fourth, Some(Fourth::FromAlpha))
 }
 
 /// What the fourth byte of a [`Codec::Unorm8`] texel is.
@@ -782,7 +805,7 @@ mod tests {
         let v0 = to_f64(two_d.fixed(SET_PIXELS_FROM_MEMORY_SRC_Y0_FRAC));
         let offset = if corner { 0.0 } else { 0.5 };
         let position = |i: u32, start: u32, origin: f64, step: f64| {
-            origin + (f64::from(i - start) + offset) * step
+            origin + f64::from(i - start) * step + offset
         };
         let span = |a: f64, b: f64, limit: u32| {
             let low = (a.min(b) - 1.0).floor().max(0.0) as u32;
@@ -1008,6 +1031,107 @@ mod tests {
         compare(0xB17, 1500, &eight_bit);
     }
 
+    /// What a blit writes to a row of `width` texels from the row
+    /// `source`, both `R8`, with `SET_PIXELS_FROM_MEMORY_SAMPLE_MODE`
+    /// `mode`, `src_x0` `origin` and `du_dx` `step`; checks that the same
+    /// blit between columns writes the same.
+    fn blit_row(source: &[u8], mode: u32, origin: f64, step: f64, width: usize) -> Vec<u8> {
+        const ONE: f64 = (1u64 << 32) as f64;
+        let [row, column] = [false, true].map(|down| {
+            let mut two_d = TwoD::default();
+            let r = &mut two_d.registers;
+            r[SET_OPERATION] = 3;
+            r[SET_PIXELS_FROM_MEMORY_SAMPLE_MODE] = mode;
+            let extent = |length: usize| match down {
+                false => [length as u32, 1],
+                true => [1, length as u32],
+            };
+            for (base, address, length) in [
+                (SET_SRC_FORMAT, SOURCE, source.len()),
+                (SET_DST_FORMAT, DESTINATION, width),
+            ] {
+                let [width, height] = extent(length);
+                for (offset, value) in [
+                    (0x00, 0xf3),
+                    (0x04, 1),
+                    (0x0c, 1),
+                    (0x14, width),
+                    (0x18, width),
+                    (0x1c, height),
+                    (0x24, address),
+                ] {
+                    r[m(base + offset)] = value;
+                }
+            }
+            let [across, along] = extent(width);
+            r[SET_PIXELS_FROM_MEMORY_DST_WIDTH] = across;
+            r[SET_PIXELS_FROM_MEMORY_DST_HEIGHT] = along;
+            // The other axis is one texel, copied 1:1.
+            let other = (f64::from(mode & 1) / 2.0, 1.0);
+            let (x, y) = match down {
+                false => ((origin, step), other),
+                true => (other, (origin, step)),
+            };
+            for (frac, value) in [
+                (SET_PIXELS_FROM_MEMORY_SRC_X0_FRAC, x.0),
+                (SET_PIXELS_FROM_MEMORY_DU_DX_FRAC, x.1),
+                (SET_PIXELS_FROM_MEMORY_SRC_Y0_FRAC, y.0),
+                (SET_PIXELS_FROM_MEMORY_DV_DY_FRAC, y.1),
+            ] {
+                set_fixed(&mut two_d, frac, (value * ONE) as i64);
+            }
+            let mut bytes = vec![0; MEMORY];
+            bytes[SOURCE as usize..][..source.len()].copy_from_slice(source);
+            let memory = Flat(Mutex::new(bytes));
+            assert_eq!(two_d.blit(&memory, &Hooks::default()), Ok(()));
+            memory.0.into_inner().unwrap()[DESTINATION as usize..][..width].to_vec()
+        });
+        assert_eq!(row, column, "the same blit down a column");
+        row
+    }
+
+    /// Blits as deko3d (`dkCmdBufResolveImage`, `dkCmdBufBlitImage`) and
+    /// nouveau (`nvc0_blit_eng2d`) program them do what the drivers' APIs
+    /// ask of them.
+    #[test]
+    fn driver_blits_resolve_mirror_and_scale() {
+        const CENTER: u32 = 0;
+        const CORNER: u32 = 1;
+        const BILINEAR: u32 = 0x10;
+        let texels = [10, 20, 100, 200, 7, 9, 0, 255];
+        // Resolves of 2 samples a pixel: deko3d's, then nouveau's.
+        for (mode, origin) in [(CENTER | BILINEAR, 0.5), (CORNER | BILINEAR, 1.0)] {
+            assert_eq!(
+                blit_row(&texels[..6], mode, origin, 2.0, 3),
+                [15, 150, 8],
+                "{mode:#x}"
+            );
+        }
+        // deko3d's of 4 samples across: the two in the middle.
+        assert_eq!(
+            blit_row(&[0, 20, 100, 0, 0, 7, 9, 0], CENTER | BILINEAR, 1.5, 4.0, 2),
+            [60, 8]
+        );
+        // Mirrored 1:1: nouveau's, then deko3d's, nearest and filtered.
+        let mirrored = [255, 0, 9, 7, 200, 100, 20, 10];
+        for filter in [0, BILINEAR] {
+            for (mode, origin) in [(CENTER, 7.0), (CORNER, 7.5)] {
+                let mode = mode | filter;
+                assert_eq!(
+                    blit_row(&texels, mode, origin, -1.0, 8),
+                    mirrored,
+                    "{mode:#x}"
+                );
+            }
+        }
+        // deko3d's halving and doubling: half a step from the corner.
+        assert_eq!(blit_row(&texels, CORNER, 1.0, 2.0, 4), [20, 200, 9, 255]);
+        assert_eq!(
+            blit_row(&texels[..2], CORNER, 0.25, 0.5, 4),
+            [10, 10, 20, 20]
+        );
+    }
+
     /// The MSAA 2x1 sample-grid reduction NVN applications blit: a
     /// 2560x720 A8R8G8B8 block-linear surface at 0 to a 1280x720 one at
     /// 8 MiB, du 2, u0 0.5, bilinear, origin centre.
@@ -1155,12 +1279,11 @@ mod tests {
     /// the cases, which reaches memory on demand if it has samples), then
     /// a second random blit from the first one's destination, which only
     /// the GPU holds by then, to a third surface. Blits the GPU does not
-    /// take (filtered ones, formats Metal has no texture for) run in
-    /// software on the written-back surfaces. Every second case runs with
-    /// the surfaces the case before left on the GPU, at the same
-    /// addresses in other sizes and formats; in the others, the blits the
-    /// GPU took are counted by their destination's memory staying as it
-    /// was until the signal.
+    /// take (of formats Metal has no texture for) run in software on the
+    /// written-back surfaces. Every second case runs with the surfaces the
+    /// case before left on the GPU, at the same addresses in other sizes
+    /// and formats; in the others, the blits the GPU took are counted by
+    /// their destination's memory staying as it was until the signal.
     #[test]
     fn blits_on_metal_match_the_software_blit() {
         const THIRD: u32 = 1 << 19;
@@ -1169,7 +1292,7 @@ mod tests {
         };
         let codes: Vec<u32> = format_codes()
             .into_iter()
-            .filter(|&code| keeps_bits(ColorFormat::from_raw(code).unwrap()))
+            .filter(|&code| super::blits_on_metal(ColorFormat::from_raw(code).unwrap()))
             .collect();
         let mut random = Random(0xB117_6B0);
         let mut on_gpu = [0, 0];
@@ -1244,7 +1367,7 @@ mod tests {
                 );
             }
         }
-        assert!(on_gpu[0] > 30 && on_gpu[1] > 10, "{on_gpu:?}");
+        assert!(on_gpu[0] > 30 && on_gpu[1] > 30, "{on_gpu:?}");
     }
 
     /// [`keeps_bits`]: every field value of every such format, the others

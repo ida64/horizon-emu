@@ -722,6 +722,16 @@ impl MmioDevice for Channel {
 /// stream stands at and whether it has faulted. A channel restored standing
 /// at a wait has a thread watching it again.
 impl Snapshot for Channel {
+    /// Waits for the run under way to end, at PUT or at a wait not met,
+    /// guest time standing still or not; what it hands an engine up to then
+    /// is the engine's to finish. No run starts afterwards: the cores that
+    /// write DMAPUT are parked, and [`poll`] looks at the clock under the
+    /// lock this takes.
+    fn quiesce(&self) -> Result<(), SnapshotError> {
+        drop(self.inner.between_runs());
+        Ok(())
+    }
+
     fn save(&self) -> Result<Vec<u8>, SnapshotError> {
         encode(&*self.inner.between_runs())
     }

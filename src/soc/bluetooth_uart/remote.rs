@@ -144,7 +144,8 @@ struct State {
     /// Identifier of the controller's next signalling request.
     next_id: u8,
     /// The controller connected to the console (reconnection), and so
-    /// opens the HID channels itself.
+    /// opens the HID channels itself, until the console closes or refuses
+    /// one.
     initiator: bool,
     /// Full input reports are being sent, the next at `next_report`.
     streaming: bool,
@@ -154,7 +155,7 @@ struct State {
     /// The SDP server, with an answer it is part way through.
     sdp: sdp::Server,
     /// The buttons the last simple HID report (0x3F) said were held; `None`
-    /// before the first of the link.
+    /// before the first of the interrupt channel.
     simple: Option<u32>,
     /// The link is authenticated and encrypted.
     secured: bool,
@@ -314,6 +315,22 @@ impl ProController {
         local
     }
 
+    /// Channel `at` is gone, closed or refused by the console. If it was a
+    /// HID channel, the controller opens no more of them on this link: that
+    /// is for the console, or for the next reconnection \[inference: asking
+    /// again at once would undo every disconnection by the console\].
+    fn close(&mut self, at: usize) {
+        let state = &mut self.state;
+        let psm = state.channels.remove(at).psm;
+        if psm == HID_INTERRUPT {
+            state.streaming = false;
+            state.simple = None;
+        }
+        if matches!(psm, HID_CONTROL | HID_INTERRUPT) {
+            state.initiator = false;
+        }
+    }
+
     /// Its configuration request for `channel`: no options, the defaults
     /// (MTU 672, Vol 3 Part A §5.1) being enough for its reports.
     fn configure(&mut self, remote: u16) -> Vec<u8> {
@@ -417,6 +434,10 @@ impl ProController {
         }
     }
 
+    /// A signalling command from the console; what the controller sends
+    /// back. The console may close a channel while something the controller
+    /// asked about it is under way: what answers that once the channel is
+    /// gone is ignored (Vol 3 Part A §6.1.1).
     fn signal(&mut self, signal: &Signal) -> Result<Vec<Vec<u8>>, String> {
         let word = |index| l2cap::word(signal.data, index);
         let refusal = |this: &Self| {
@@ -445,7 +466,7 @@ impl ProController {
                 let (destination, source) = (word(0).unwrap(), word(1).unwrap());
                 let result = word(2).unwrap();
                 let Some(at) = self.state.channels.iter().position(|c| c.local == source) else {
-                    return refusal(self);
+                    return Ok(Vec::new());
                 };
                 match result {
                     l2cap::CONNECTION_PENDING => Ok(Vec::new()),
@@ -453,7 +474,12 @@ impl ProController {
                         self.state.channels[at].remote = destination;
                         Ok(vec![self.configure(destination)])
                     }
-                    _ => refusal(self),
+                    // Refused, for want of the service, security or
+                    // resources (§4.3): there is no channel.
+                    _ => {
+                        self.close(at);
+                        Ok(Vec::new())
+                    }
                 }
             }
             l2cap::CONFIGURATION_REQUEST if signal.data.len() >= 4 => {
@@ -486,7 +512,7 @@ impl ProController {
                 let (source, flags, result) =
                     (word(0).unwrap(), word(1).unwrap(), word(2).unwrap());
                 let Some(at) = self.state.channels.iter().position(|c| c.local == source) else {
-                    return refusal(self);
+                    return Ok(Vec::new());
                 };
                 if flags != 0 || result != 0 {
                     return refusal(self);
@@ -496,23 +522,42 @@ impl ProController {
             }
             l2cap::DISCONNECTION_REQUEST if signal.data.len() == 4 => {
                 let (destination, source) = (word(0).unwrap(), word(1).unwrap());
-                let Some(at) = self
+                // For a channel already gone the answer is the same (§6.1.1).
+                if let Some(at) = self
                     .state
                     .channels
                     .iter()
-                    .position(|c| c.local == destination && c.remote == source)
-                else {
-                    return refusal(self);
-                };
-                let channel = self.state.channels.remove(at);
-                if channel.psm == HID_INTERRUPT {
-                    self.state.streaming = false;
+                    .position(|c| c.local == destination)
+                {
+                    // The console's end is not known (0) until it accepts
+                    // the connection; it may close it instead.
+                    if ![0, source].contains(&self.state.channels[at].remote) {
+                        return refusal(self);
+                    }
+                    self.close(at);
                 }
                 Ok(vec![l2cap::signal(
                     l2cap::DISCONNECTION_RESPONSE,
                     signal.id,
                     signal.data,
                 )])
+            }
+            // The console does not have the channel a request of the
+            // controller's was about. The reason data names its two ends, the
+            // console's first (§4.1), or none (0, 0) where Bluedroid sends it.
+            l2cap::COMMAND_REJECT
+                if signal.data.len() == 6 && word(0) == Some(l2cap::INVALID_CID) =>
+            {
+                let (remote, local) = (word(1).unwrap(), word(2).unwrap());
+                if let Some(at) = self
+                    .state
+                    .channels
+                    .iter()
+                    .position(|c| c.local == local && c.remote == remote)
+                {
+                    self.close(at);
+                }
+                Ok(Vec::new())
             }
             // The extended features mask (type 2): none (§4.12)
             // \[assumption: a device that needs none of them\].
@@ -597,7 +642,8 @@ impl ProController {
 
     /// Having paged the console, the controller opens the HID control
     /// channel and, once that is configured, the interrupt channel (HID
-    /// Profile: the device that reconnects opens both).
+    /// Profile: the device that reconnects opens both), each once
+    /// ([`Self::close`]).
     fn open_channels(&mut self, due: &mut Due) {
         // It opens them once the link it paged is secure.
         if !self.state.initiator || !self.state.secured {

@@ -163,7 +163,10 @@ pub struct Syncpoints {
     watchers: Mutex<Vec<Watcher>>,
 }
 
-/// Told that the syncpoints changed; must not change them itself.
+/// Told that the syncpoints changed, on the thread that changed them and
+/// with whatever locks it holds. So a watcher must not change them itself,
+/// nor take a lock that anyone holds while changing them (the GPU makes
+/// increments with its state locked); it is to leave word and return.
 pub type Watcher = Box<dyn Fn() + Send + Sync>;
 
 impl Default for Syncpoints {
@@ -423,8 +426,6 @@ impl MmioDevice for Host1xSync {
 /// Saves the syncpoints for every device that counts on them (values,
 /// thresholds, enabled threshold interrupts, their status and the level
 /// last driven onto the interrupt line), and the configuration registers.
-/// The line is not driven again: the interrupt controller saves its own
-/// level.
 impl Snapshot for Host1xSync {
     fn save(&self) -> Result<Vec<u8>, SnapshotError> {
         let syncpoints = encode(&*self.syncpoints.state.lock().unwrap())?;
@@ -435,13 +436,25 @@ impl Snapshot for Host1xSync {
         ))
     }
 
+    /// The line is driven to the restored level, which the interrupt
+    /// controller, restored before, has saved as well; but a snapshot may
+    /// have been taken while devices still counted syncpoints, after it was
+    /// saved. The line would then be low there, taken to be up here and so
+    /// never raised again, and nvservices clears the status that keeps it
+    /// up only when the interrupt comes.
     fn restore(&self, state: &[u8]) -> Result<(), SnapshotError> {
         let (syncpoints, configuration, non_secure): (Vec<u8>, Vec<u8>, u32) =
             decode("host1x", state)?;
         let syncpoints = decode("host1x syncpoints", &syncpoints)?;
         self.configuration.restore(&configuration)?;
         self.non_secure.store(non_secure, Ordering::SeqCst);
-        *self.syncpoints.state.lock().unwrap() = syncpoints;
+        {
+            let mut state = self.syncpoints.state.lock().unwrap();
+            *state = syncpoints;
+            if let Some(line) = &self.syncpoints.line {
+                line(state.asserted);
+            }
+        }
         self.syncpoints.tell();
         Ok(())
     }
@@ -549,5 +562,26 @@ mod tests {
         write(&host1x, 0xF60, 1 << 3);
         assert_eq!(syncpoints.get(3), Some(3));
         assert!(level.load(SeqCst));
+    }
+
+    /// A snapshot can hold the interrupt controller with the line low and a
+    /// status bit set here, where it was saved before work under way counted
+    /// a syncpoint. nvservices clears the bit only when the interrupt comes,
+    /// so the restore has to raise the line.
+    #[test]
+    fn a_restore_brings_the_line_to_the_level_the_status_asks_for() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (syncpoints, host1x, _) = watched();
+        write(&host1x, 0x1380 + 40 * 4, 1);
+        write(&host1x, 0xF24, 1 << 8);
+        let quiet = host1x.save().unwrap();
+        syncpoints.add(40, 1);
+        let reached = host1x.save().unwrap();
+
+        let (_, restored, level) = watched();
+        restored.restore(&reached).unwrap();
+        assert!(level.load(SeqCst));
+        restored.restore(&quiet).unwrap();
+        assert!(!level.load(SeqCst));
     }
 }

@@ -25,12 +25,15 @@
 //!
 //! The stack operations are per lane: `SSY`/`PBK`/`PCNT` push their target
 //! with its kind; `SYNC` pops an `SSY` entry and jumps to it; `BRK` pops
-//! up to and including the innermost `PBK` entry (dropping inner `SSY`
-//! entries the breaking lane leaves behind) and jumps to it; `CONT` does
-//! the same for `PCNT`. That is the warp-level reconvergence stack seen
-//! from one lane. These three, like `SSY`/`PBK`/`PCNT`, may be
-//! predicated or CC-conditional; a lane that does not take them falls
-//! through.
+//! up to and including the innermost `PBK` entry and jumps to it,
+//! dropping whatever the breaking lane leaves behind above it: the `SSY`
+//! entries of ifs, and the `PCNT` entry of a loop that pushes one at the
+//! head of each iteration [public: Mesa `nv50_ir_from_nir.cpp`,
+//! `visit(nir_loop)`, compiles every loop so]; `CONT` does the same for
+//! `PCNT` (above it may be the `PBK` entry of a `switch` in the loop).
+//! That is the warp-level reconvergence stack seen from one lane. These
+//! three, like `SSY`/`PBK`/`PCNT`, may be predicated or CC-conditional; a
+//! lane that does not take them falls through.
 //!
 //! A program that runs more than [`STEP_LIMIT`] instructions in one
 //! invocation, or reaches its terminating branch-to-self (it would never
@@ -98,7 +101,7 @@
 //! `FSET`, `FSETP`, `MUFU`, `RRO`, `F2I`, `I2F`, `F2F` (32-bit float forms).
 //! Integer: `IADD`, `IADD32I`, `IADD3`, `ISCADD`, `ISCADD32I`, `IMNMX`,
 //! `ISETP`, `ISET`, `ICMP`, `LOP`, `LOP32I`, `LOP3`, `SHL`, `SHR`, `BFE`,
-//! `BFI`, `XMAD`, `SEL`, `MOV`, `MOV32I`, `VMAD`, `VSETP`.
+//! `BFI`, `XMAD`, `IMAD`, `SEL`, `MOV`, `MOV32I`, `VMAD`, `VSETP`.
 //! Predicates: `PSETP`, `P2R`, `R2P`. System: `S2R SR_Y_DIRECTION`
 //! (graphics), `S2R SR_INVOCATION_INFO` (geometry), `S2R SR_LANEID`,
 //! `SR_TID`, `SR_TID.X/Y/Z`, `SR_CTAID.X/Y/Z` (compute). Memory: `LDC`,
@@ -136,7 +139,9 @@ use std::cell::RefCell;
 
 use super::super::Unmodeled;
 use super::decode::Op;
-use super::{Attributes, Env, FragmentOutput, Plane, Program, Quad, ShaderType};
+use super::{
+    Attributes, Env, FragmentOutput, Header, Interpolation, Plane, Program, Quad, ShaderType,
+};
 
 /// Instructions one invocation may execute before it is declared stuck.
 pub const STEP_LIMIT: u64 = 1 << 20;
@@ -262,11 +267,13 @@ enum Io<'a> {
     Geometry(Geometry<'a>),
     Compute(Compute<'a>),
     Fragment {
+        header: &'a Header,
         planes: &'a [Plane; 256],
         x: u32,
         y: u32,
         covered: [bool; 4],
         centroids: [[f32; 2]; 4],
+        front_facing: bool,
     },
 }
 
@@ -466,11 +473,13 @@ pub(super) fn run_fragment(
         env,
         lanes,
         io: Io::Fragment {
+            header,
             planes: quad.planes,
             x: quad.x,
             y: quad.y,
             covered: quad.covered,
             centroids: quad.centroids,
+            front_facing: quad.front_facing,
         },
         op: Op::Invalid,
         word: 0,
@@ -478,10 +487,6 @@ pub(super) fn run_fragment(
         steps: 0,
         local: Default::default(),
     };
-    if !quad.front_facing {
-        // Nothing in the modeled instruction set reads the facing of the
-        // primitive (IPA of a[0x3fc] is refused), so it has no effect.
-    }
     machine.run()?;
     // Outputs: each render target with any enabled component takes four
     // consecutive registers from R0 (component c at base + c), in target
@@ -980,8 +985,8 @@ impl<'a, const L: usize> Machine<'a, L> {
                             return Ok(());
                         }
                         // SYNC pops only its own SSY entry; BRK and CONT
-                        // unwind inner SSY entries.
-                        if kind == Kind::Sync || entry != Kind::Sync {
+                        // drop the entries above theirs, of any kind.
+                        if kind == Kind::Sync {
                             return m.fail(&format!("stack holds {entry:?}"));
                         }
                     }
@@ -1692,7 +1697,9 @@ impl<'a, const L: usize> Machine<'a, L> {
     /// times the multiplier register (the compiler passes w, from
     /// `MUFU.RCP` of `IPA.PASS a[0x7c]`, for perspective inputs). SC,
     /// indexed reads, the OFFSET sample mode and the predicate operand
-    /// are not modeled.
+    /// are not modeled. An input the header declares constant is the
+    /// provoking vertex's word, bit for bit, in PASS as in CONSTANT
+    /// \[inference: it has no other value anywhere\]: it may be an integer.
     /// CENTROID (sample mode 1) evaluates at the lane's centroid
     /// ([`Quad::centroids`](super::Quad::centroids)): the pixel center
     /// with one sample per pixel or all samples covered, else a covered
@@ -1700,10 +1707,12 @@ impl<'a, const L: usize> Machine<'a, L> {
     fn ipa(&mut self, active: Mask) -> Result<(), Unmodeled> {
         let w = self.word;
         let Io::Fragment {
+            header,
             planes,
             x,
             y,
             centroids,
+            front_facing,
             ..
         } = self.io
         else {
@@ -1712,7 +1721,8 @@ impl<'a, const L: usize> Machine<'a, L> {
         // CONSTANT reads an input that is constant across the primitive
         // (one the header declares so has a plane without slope, see
         // `pipeline`'s flat planes): the provoking vertex's word as it
-        // is, the plane's base.
+        // is, the plane's base. So does any mode of an input declared so:
+        // the sum with a slope of 0 is not the identity (-0.0, NaNs).
         let mode = bits(w, 54, 2);
         self.require(mode <= 2, "mode SC")?;
         self.require(!bit(w, 38), "IDX")?;
@@ -1721,12 +1731,25 @@ impl<'a, const L: usize> Machine<'a, L> {
         self.require(bits(w, 39, 8) == RZ, "sample-offset register")?;
         let attribute = bits(w, 28, 10);
         self.require(attribute.is_multiple_of(4), "unaligned attribute")?;
-        self.require(attribute != 0x3fc, "front-facing attribute")?;
+        // The facing of the primitive: all ones for a front-facing one,
+        // else 0 [public: Mesa nouveau `NVC0LoweringPass::handleRDSV`,
+        // SV_FACE: a[0x3fc] interpolated flat, which it makes a float by
+        // `-(x | 1)`, 1 for the front and -1 for the back].
+        if attribute == 0x3fc {
+            self.require(mode != 1 && !bit(w, 51), "front-facing attribute calculated with")?;
+            let facing = if front_facing { u32::MAX } else { 0 };
+            return self.each(active, |m, lane| {
+                m.set(lane, bits(w, 0, 8), facing);
+                Ok(())
+            });
+        }
         let plane = planes[(attribute / 4) as usize];
         self.require(
             mode != 2 || (plane.dx == 0.0 && plane.dy == 0.0),
             "mode CONSTANT of an interpolated input",
         )?;
+        let flat =
+            mode == 2 || header.ps_interpolation((attribute / 4) as usize) == Interpolation::Flat;
         let (rd, rb) = (bits(w, 0, 8), bits(w, 20, 8));
         let sat = bit(w, 51);
         let centroid = bits(w, 52, 2) == 1;
@@ -1738,7 +1761,7 @@ impl<'a, const L: usize> Machine<'a, L> {
             };
             let px = (x + (lane as u32 & 1)) as f32 + ox;
             let py = (y + (lane as u32 >> 1)) as f32 + oy;
-            let mut value = if mode == 2 {
+            let mut value = if flat {
                 plane.base
             } else {
                 plane.base + plane.dx * px + plane.dy * py

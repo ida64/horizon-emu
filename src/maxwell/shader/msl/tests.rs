@@ -25,9 +25,11 @@ use super::super::super::sampling::{
     FetchRequest, GatherRequest, Query, SampleRequest, Target as TextureTarget, TextureUnit,
 };
 use super::super::super::{GpuMemory, Unmodeled};
-use super::super::tests::{ROOT, TITLE, elf, members, stages, yaz0};
+use super::super::tests::{
+    ROOT, TITLE, elf, loops_with_continue, members, stages, with_header, yaz0,
+};
 use super::super::{ConstantBuffer, Env, FragmentOutput, Plane, Program, Quad, ShaderType};
-use super::{TextureKind, Translated, translate};
+use super::{Fetch, NativeVertex, TextureKind, Translated, translate, translate_vertex};
 
 /// The corpus: (name, program) for every distinct pixel program.
 fn corpus() -> Vec<(String, Program)> {
@@ -80,11 +82,12 @@ impl Gpu {
         Some(Gpu { device, queue })
     }
 
-    /// A render pipeline of `source` with `targets` RGBA32Float color
-    /// attachments.
+    /// A render pipeline of `source`, with the vertex function `vertex`
+    /// and `targets` RGBA32Float color attachments.
     fn pipeline(
         &self,
         source: &str,
+        vertex: &str,
         targets: usize,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
         let options = MTLCompileOptions::new();
@@ -99,7 +102,7 @@ impl Gpu {
                 .ok_or_else(|| format!("no function {name}"))
         };
         let descriptor = MTLRenderPipelineDescriptor::new();
-        let vertex = function("vertex_main")?;
+        let vertex = function(vertex)?;
         let fragment = function("fragment_main")?;
         descriptor.setVertexFunction(Some(&vertex));
         descriptor.setFragmentFunction(Some(&fragment));
@@ -231,7 +234,7 @@ fn corpus_translates_and_compiles() {
                     let outputs = targets(program);
                     let source = t.source(program, &outputs, false, None, None, None, false);
                     let start = std::time::Instant::now();
-                    if let Err(e) = gpu.pipeline(&source, outputs.len()) {
+                    if let Err(e) = gpu.pipeline(&source, "vertex_main", outputs.len()) {
                         panic!("{name}: {e}\n{source}");
                     }
                     let time = start.elapsed();
@@ -503,16 +506,36 @@ fn interpret_quads(
     Ok(pixels)
 }
 
-/// The GPU's colors of every pixel, per target, row-major.
+/// The GPU's colors of every pixel, per target, row-major, with the
+/// inputs from the planes of `input`.
 fn render(
     gpu: &Gpu,
     program: &Program,
     t: &Translated,
     input: &Inputs,
 ) -> Result<Vec<Vec<[f32; 4]>>, String> {
+    render_with(gpu, program, t, input, None)
+}
+
+/// [`render`]; with `native`, a vertex function and the bytes of its
+/// stream 0 (three vertices), as a native draw of one triangle instead of
+/// from planes.
+fn render_with(
+    gpu: &Gpu,
+    program: &Program,
+    t: &Translated,
+    input: &Inputs,
+    native: Option<(&NativeVertex, &[u8])>,
+) -> Result<Vec<Vec<[f32; 4]>>, String> {
     let outputs = targets(program);
+    let vertex = native.map(|(vertex, _)| vertex);
     let pipeline = gpu.pipeline(
-        &t.source(program, &outputs, false, None, None, None, false),
+        &t.source(program, &outputs, false, None, None, vertex, false),
+        if native.is_some() {
+            "vertex_native"
+        } else {
+            "vertex_main"
+        },
         outputs.len(),
     )?;
     let positions: [[f32; 4]; 6] = [
@@ -647,6 +670,22 @@ fn render(
         .chain([bytes(&COVERING)])
         .map(|data| gpu.buffer(&data))
         .collect();
+    // A native draw's bindings (`NativeVertex::new`): its elements as they
+    // are, the viewport of the whole target with y down, and the words of
+    // one instance and stream 0.
+    let native = native.map(|(_, stream)| {
+        let (x, y) = (WIDTH as f32 / 2.0, HEIGHT as f32 / 2.0);
+        let view = [x, y, 1.0, x, y, 0.0, 1.0 / x, 1.0 / y, 0.0, 0.0];
+        let mut words = [0u32; super::INDEXED_WORD + 1];
+        words[3] = stream.len() as u32 / 3;
+        words[super::INDEXED_WORD] = 1;
+        [
+            (gpu.buffer(&bytes(&[0u32; 2])), 0),
+            (gpu.buffer(&bytes(&view)), 1),
+            (gpu.buffer(&bytes(&words)), 29),
+            (gpu.buffer(stream), super::STREAM_BUFFER),
+        ]
+    });
     // SAFETY: buffers and textures outlive the command buffer; indices are
     // the function's bindings.
     unsafe {
@@ -667,7 +706,14 @@ fn render(
             encoder.setFragmentTexture_atIndex(Some(texture), i);
             encoder.setFragmentSamplerState_atIndex(Some(&sampler), i);
         }
-        encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 6);
+        if let Some(native) = &native {
+            for (buffer, index) in native {
+                encoder.setVertexBuffer_offset_atIndex(Some(buffer), 0, *index);
+            }
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+        } else {
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 6);
+        }
     }
     encoder.endEncoding();
     command.commit();
@@ -826,10 +872,11 @@ fn branch(base: u64, from: usize, to: usize) -> u64 {
 /// reaches the PBK with the SSY entry still stacked and BRK unwinds it),
 /// a counted loop with a predicated BRK, and a predicated KIL: the forms
 /// of `shader::tests` `reconvergence_break_and_indirect_branch`,
-/// `counted_loop_breaks_at_predicate` and `predicate_kill`.
+/// `counted_loop_breaks_at_predicate` and `predicate_kill`; and its
+/// `loops_with_continue`.
 fn control_flow_programs() -> Vec<Program> {
     let fsetp_lt_p0 = 0x5bb1000000070007 | (4 << 8) | (5 << 20) | (7 << 39);
-    vec![
+    let mut programs = vec![
         assembled(&[
             0xe003ff870ff7ff04, // IPA R4, a[0x70] (window x)
             mov(5, 1f32.to_bits()),
@@ -863,7 +910,9 @@ fn control_flow_programs() -> Vec<Program> {
             mov(0, 7f32.to_bits()),
             0xe30000000007000f,
         ]),
-    ]
+    ];
+    programs.extend(loops_with_continue().map(|words| assembled(&words)));
+    programs
 }
 
 #[test]
@@ -896,6 +945,107 @@ fn control_flow_matches_interpreter() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// A flat input reaches the program as the provoking vertex's word, bit
+/// for bit, in the interpreter and on Metal, from planes as from a
+/// varying: an integer is no float to calculate with (5 would be
+/// flushed to 0, -1 become the canonical NaN, the sign bit alone lose
+/// its sign to a sum with 0.0). Read by `IPA` CONSTANT, and by PASS.
+#[test]
+fn flat_inputs_keep_their_bits() {
+    const EXIT: u64 = 0xe30000000007000f;
+    const FLAT: [u32; 4] = [5, u32::MAX, i32::MIN as u32, 0x3fc0_0000];
+    // Attributes 0 (the position) and 1 (the flat words) from one stream,
+    // four 32-bit words each, handed on as they are.
+    let mut header = [0; 0x50];
+    header[..4].copy_from_slice(&0x0401u32.to_le_bytes());
+    let four = 3 << 47;
+    let vertex = with_header(
+        &header,
+        &[
+            0xefd8_7f80_0807_ff00 | four, // ALD R0, a[0x80]
+            0xefd8_7f80_0907_ff04 | four, // ALD R4, a[0x90]
+            0xeff0_7f80_0707_ff00 | four, // AST a[0x70], R0
+            0xeff0_7f80_0807_ff04 | four, // AST a[0x80], R4
+            EXIT,
+        ],
+    );
+    let fetches = [0, 1].map(|attribute| Fetch {
+        attribute,
+        raw: 7 << 27 | 1 << 21 | (16 * attribute) << 7,
+        slot: 0,
+    });
+    // One triangle over the whole target; the first vertex provokes.
+    let positions = [
+        [-1f32, -1.0, 0.0, 1.0],
+        [3.0, -1.0, 0.0, 1.0],
+        [-1.0, 3.0, 0.0, 1.0],
+    ];
+    let stream: Vec<u8> = positions
+        .iter()
+        .zip([FLAT, [7; 4], [9; 4]])
+        .flat_map(|(position, flat)| [bytes(position), bytes(&flat)].concat())
+        .collect();
+    header[..4].copy_from_slice(&0x1402u32.to_le_bytes());
+    header[0x18] = 0x55; // a[0x80]-a[0x8c] constant
+    header[0x48] = 15;
+    let gpu = Gpu::new();
+    for mode in [2, 0] {
+        let ipa =
+            |rd: u64, attribute: u64| 0xe003_ff80_0ff7_ff00 | mode << 54 | attribute << 28 | rd;
+        // I2F: a color target need not keep an integer's bits.
+        let i2f = |rd: u64, rb: u64| 0x5cb8_0000_0007_2a00 | rb << 20 | rd;
+        let program = with_header(
+            &header,
+            &[
+                ipa(4, 0x80),
+                ipa(5, 0x84),
+                ipa(6, 0x88),
+                ipa(3, 0x8c),
+                i2f(0, 4),
+                i2f(1, 5),
+                i2f(2, 6),
+                EXIT,
+            ],
+        );
+        let t = translate(&program, &[]).expect("translates");
+        let mut input = inputs(&t, 1);
+        for (plane, word) in input.planes[0x80 / 4..].iter_mut().zip(FLAT) {
+            *plane = Plane {
+                dx: 0.0,
+                dy: 0.0,
+                base: f32::from_bits(word),
+            };
+        }
+        let expected = [5.0, -1.0, i32::MIN as f32, 1.5];
+        for output in interpret(&program, &input).expect("interprets") {
+            assert_eq!(output.colors[0], expected, "interpreter, mode {mode}");
+        }
+        let Some(gpu) = &gpu else {
+            continue;
+        };
+        let varyings: Vec<_> = t
+            .ipa_words
+            .iter()
+            .map(|&word| (word, program.header().ps_interpolation(word as usize)))
+            .collect();
+        let native = NativeVertex::new(
+            &translate_vertex(&vertex, &[]).expect("translates"),
+            &fetches,
+            &varyings,
+            &[],
+            false,
+            None,
+            false,
+        )
+        .expect("a vertex function");
+        for native in [None, Some((&native, &stream[..]))] {
+            let path = if native.is_some() { "native" } else { "planes" };
+            let colors = render_with(gpu, &program, &t, &input, native).expect("renders");
+            assert_eq!(colors[0], [expected; WIDTH * HEIGHT], "{path}, mode {mode}");
         }
     }
 }
@@ -1040,6 +1190,70 @@ fn integer_and_flag_instructions_match_interpreter() {
             assert_eq!(pixel.map(f32::to_bits), expected, "program {index}");
         }
     }
+}
+
+/// `IMAD`: the low word of the product or, HI, the high one of a product
+/// of signed or unsigned operands, plus C, with either negated, from
+/// registers, an immediate and constant buffers, in the interpreter and on
+/// Metal; the carry in is refused by both.
+#[test]
+fn imad_matches_interpreter() {
+    let exit = 0xe30000000007000f;
+    let (high, minus_product, minus_c) = (1 << 54, 1 << 51, 1 << 52);
+    let (a_signed, b_signed) = (1 << 48, 1 << 53);
+    let imad = |rd, ra, rb| r_form(0x5a00, rd, ra, rb, 6);
+    let values = [mov(4, 0xffff_fffb), mov(5, 0x8000_0000), mov(6, 7), mov(7, 3), mov(8, 0xf0f0)];
+    let program = |code: &[u64]| assembled(&[&values, code, &[exit]].concat());
+    // c3[0] as B, and as C.
+    let constants = [
+        0x4a00 << 48 | 0x7_0000 | 7 << 8 | 3 << 34 | 6 << 39,
+        0x5200 << 48 | 0x7_0000 | 1 | 7 << 8 | 3 << 34 | 8 << 39,
+    ];
+    let programs = [
+        (
+            program(&[
+                imad(0, 4, 5),
+                imad(1, 7, 8) | minus_product,
+                imad(2, 7, 8) | minus_c,
+                // (-5 * -2^31) >> 32 = 2.
+                imad(3, 4, 5) | high | a_signed | b_signed,
+            ]),
+            Some([0x8000_0007, 7u32.wrapping_sub(3 * 0xf0f0), 3 * 0xf0f0 - 7, 9]),
+        ),
+        (
+            program(&[
+                // (2^32 - 5) 2^31, -5 2^31 and (2^32 - 5) -2^31, >> 32.
+                imad(0, 4, 5) | high,
+                imad(1, 4, 5) | high | a_signed,
+                imad(2, 4, 5) | high | b_signed,
+                // R4 * -3 + R6.
+                0x3500 << 48 | 0x7_0000 | 3 | 4 << 8 | 0x7_fffd << 20 | 6 << 39,
+            ]),
+            Some([0x7fff_fffd + 7, 4, 0x8000_0002 + 7, 22]),
+        ),
+        (program(&constants), None),
+    ];
+    let gpu = Gpu::new();
+    for (index, (program, words)) in programs.iter().enumerate() {
+        let t = translate(program, &[]).unwrap_or_else(|e| panic!("program {index}: {e}"));
+        let input = inputs(&t, 1);
+        let words = words.unwrap_or_else(|| {
+            let c = u32::from_le_bytes(input.buffers[3][..4].try_into().unwrap());
+            let product = 3u32.wrapping_mul(c).wrapping_add(7);
+            [product, c.wrapping_add(3 * 0xf0f0), 0, 0]
+        });
+        let expected = interpret(program, &input).expect("interprets")[0].colors[0];
+        assert_eq!(expected.map(f32::to_bits), words, "program {index}");
+        let Some(gpu) = &gpu else {
+            continue;
+        };
+        let colors = render(gpu, program, &t, &input).expect("renders");
+        for pixel in &colors[0] {
+            assert_eq!(pixel.map(f32::to_bits), words, "program {index}");
+        }
+    }
+    let carry = program(&[imad(0, 4, 5) | 1 << 49]);
+    assert!(translate(&carry, &[]).is_err());
 }
 
 /// `TLD4`, `TLD4S`, `TLDS` and `TLD` take their operands from the
@@ -1348,7 +1562,7 @@ const VERTEX_FORMATS: [(u32, u32); 12] = [
 /// swapped), random constant buffers.
 #[test]
 fn vertex_programs_match_the_interpreter() {
-    use super::{Fetch, NativeVertex, STREAM_BUFFER, translate_vertex};
+    use super::STREAM_BUFFER;
     use crate::maxwell::pipeline::fetch_attribute;
     use crate::maxwell::shader::Attributes;
     use objc2_metal::{MTLComputeCommandEncoder, MTLComputePipelineState};

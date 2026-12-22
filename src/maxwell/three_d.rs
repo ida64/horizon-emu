@@ -14,6 +14,7 @@ use super::pipeline::{
     self, Batch, Bindings, Caches, ConstantBuffer, Context, Element, IndexRun, Registers, Topology,
 };
 use super::surface::{Rect, Window};
+use super::texture::format::linear_to_srgb;
 use super::{GpuMemory, Hooks, Unmodeled};
 
 /// Method registers below the macro methods.
@@ -958,6 +959,16 @@ impl ThreeD {
     /// bits the front stencil write mask (`0x139c`) lets through
     /// (`CLEAR_STENCIL`, `CLEAR_FLAGS.STENCIL_MASK`,
     /// `STENCIL_FRONT_MASK`).
+    ///
+    /// `SET_COLOR_CLEAR_VALUE` is a linear color: a target of an sRGB
+    /// format stores its red, green and blue encoded, as it does a draw's.
+    /// \[inference: NVIDIA's resource manager (open-gpu-kernel-modules
+    /// `ctrl9096.h`, `NV9096_CTRL_CMD_SET_ZBC_COLOR_CLEAR`) keeps the
+    /// "format-independent clear color sent in the 3D class" apart from the
+    /// "raw framebuffer values" it becomes in a format, `A8BL8GL8RL8`
+    /// having entries of its own beside `A8B8G8R8`; and Mesa's NVK
+    /// (`nvk_cmd_clear.c`) and nouveau (`nvc0_surface.c`) send the color of
+    /// their APIs, which define it as linear for an sRGB target, as it is.\]
     fn clear(
         &mut self,
         argument: u32,
@@ -1025,7 +1036,7 @@ impl ThreeD {
             }
             let target = (select >> (4 + 3 * slot)) & 7;
             if let Some((surface, format)) = pipeline::color_target(r, target)? {
-                let color: [f32; 4] = std::array::from_fn(|i| {
+                let mut color: [f32; 4] = std::array::from_fn(|i| {
                     f32::from_bits(r.get(SET_COLOR_CLEAR_VALUE * 4 + 4 * i as u32))
                 });
                 if let Some(metal) = &hooks.metal
@@ -1041,6 +1052,11 @@ impl ThreeD {
                 {
                     // Done on the GPU.
                 } else {
+                    if format.is_srgb() {
+                        for component in &mut color[..3] {
+                            *component = linear_to_srgb(*component);
+                        }
+                    }
                     let rect = texels;
                     let mut window = Window::load(memory, surface, rect)?;
                     let full = components == 0xF;

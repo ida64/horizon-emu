@@ -228,8 +228,8 @@ fn walk(program: &Program, tables: &BTreeMap<u32, Vec<u32>>) -> Result<Graph, St
                         break Some(target);
                     }
                     // SYNC pops only its own SSY entry; BRK and CONT
-                    // unwind inner SSY entries.
-                    if kind == 0 || entry != 0 {
+                    // drop the entries above theirs, of any kind.
+                    if kind == 0 {
                         break None;
                     }
                 };

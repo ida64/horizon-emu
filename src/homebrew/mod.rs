@@ -103,6 +103,7 @@
 //! `eglInitialize`. That is the program's dependence,
 //! not something missing here.
 
+pub mod counter_frequency;
 pub mod firmware;
 pub mod program;
 

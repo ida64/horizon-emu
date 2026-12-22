@@ -15,7 +15,13 @@
 //!
 //! Execution is in order and complete: by the time a channel's GP_GET
 //! has passed an entry, everything that entry asked for has been done, so
-//! wait-for-idle, flushes and TLB invalidates have nothing to wait for. A
+//! wait-for-idle, flushes and TLB invalidates have nothing to wait for.
+//! What the engines have done may not be in memory yet (draws they hold
+//! back, work on the host GPU): they put it there before a release that
+//! lets others look ([`Engines::release`]), and before the host itself
+//! reads what a program may have stored ([`Engines::before_host_read`]):
+//! pushbuffer segments and the semaphores it acquires \[assumption: not
+//! the rings, USERD and instance blocks, which are the driver's own\]. A
 //! channel stops between methods for a syncpoint wait or a semaphore
 //! acquire that is not yet satisfied ([`Wait`]); executing it again
 //! retries that method. Where execution stood inside a segment is kept
@@ -504,7 +510,7 @@ impl Context {
                 self.finish_entry(env.bus)?;
                 continue;
             }
-            let word = fetch(segment, &self.space, env.bus)?;
+            let word = fetch(segment, self.engines.as_mut(), memory)?;
             let executed = match self.run {
                 Some(run) => {
                     let done = self.method(env, memory, run.subchannel, run.method, word)?;
@@ -725,7 +731,7 @@ impl Context {
     }
 
     /// Whether `wait`, the wait this channel stopped at, is over.
-    pub fn acquired(&self, env: &Env, wait: Wait) -> Result<bool, Unmodeled> {
+    pub fn acquired(&mut self, env: &Env, wait: Wait) -> Result<bool, Unmodeled> {
         Ok(match wait {
             Wait::Syncpoint {
                 index, threshold, ..
@@ -740,6 +746,10 @@ impl Context {
                 ..
             } => {
                 let mut value = [0; 4];
+                let memory = ChannelMemory::new(self.space, env.bus);
+                self.engines
+                    .before_host_read(&memory, address, value.len())
+                    .map_err(|unmodeled| with_fault(&memory, unmodeled))?;
                 self.space.read(env.bus, address, &mut value)?;
                 let value = u32::from_le_bytes(value);
                 match operation {
@@ -761,21 +771,22 @@ fn with_fault(memory: &ChannelMemory, Unmodeled(what): Unmodeled) -> Unmodeled {
     Unmodeled(format!("{what}{fault}"))
 }
 
-/// The word at the segment's position, fetching ahead.
+/// The word at the segment's position, fetching ahead, with what `engines`
+/// hold of the words fetched in memory first.
 fn fetch(
     segment: &mut Segment,
-    space: &AddressSpace,
-    bus: &dyn BusMemory,
+    engines: &mut dyn Engines,
+    memory: &ChannelMemory,
 ) -> Result<u32, Unmodeled> {
     let cached = segment.cached_from..segment.cached_from + segment.cache.len() as u32;
     if !cached.contains(&segment.position) {
         let count = (segment.length - segment.position).min(FETCH_WORDS);
+        let address = segment.address + u64::from(segment.position) * 4;
         let mut bytes = vec![0; count as usize * 4];
-        space.read(
-            bus,
-            segment.address + u64::from(segment.position) * 4,
-            &mut bytes,
-        )?;
+        engines
+            .before_host_read(memory, address, bytes.len())
+            .map_err(|unmodeled| with_fault(memory, unmodeled))?;
+        memory.space.read(memory.bus, address, &mut bytes)?;
         let (words, _) = bytes.as_chunks::<4>();
         segment.cache = words.iter().map(|word| u32::from_le_bytes(*word)).collect();
         segment.cached_from = segment.position;
@@ -1157,7 +1168,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::{super::mmu::tests::TestBus, *};
-    use crate::maxwell::GpuMemory;
+    use crate::maxwell::{self, GpuMemory, RendererKind};
 
     const IOVA: u64 = mmu::SMMU_BIT;
     const INSTANCE: u64 = IOVA | 0x1_0000;
@@ -1217,10 +1228,16 @@ mod tests {
         }
     }
 
+    /// A channel with [`Recorder`] engines ([`channel_of`]).
+    fn channel(bus: &TestBus) -> (Context, Recorder) {
+        let engines = Recorder::default();
+        (channel_of(bus, Box::new(engines.clone())), engines)
+    }
+
     /// A channel as nvservices sets one up (annex fifo §4.1): instance
     /// block with a 4 KiB-page address space mapping the ring, a
     /// pushbuffer page and a semaphore page one to one onto low IOVAs.
-    fn channel(bus: &TestBus) -> (Context, Recorder) {
+    fn channel_of(bus: &TestBus, engines: Box<dyn Engines>) -> Context {
         bus.instance(INSTANCE, DIRECTORY, mmu::BigPage::K128, 1 << 37);
         bus.small_table(DIRECTORY, TABLE);
         for page in [RING, PUSHBUFFER, SEMAPHORE] {
@@ -1230,9 +1247,7 @@ mod tests {
         bus.put(INSTANCE + RAMFC_USERD_HI, (USERD >> 32) as u32);
         bus.put(INSTANCE + RAMFC_GP_BASE, RING as u32);
         bus.put(INSTANCE + RAMFC_GP_BASE_HI, ENTRIES.trailing_zeros() << 16);
-        let engines = Recorder::default();
-        let context = Context::load(bus, INSTANCE, Box::new(engines.clone())).unwrap();
-        (context, engines)
+        Context::load(bus, INSTANCE, engines).unwrap()
     }
 
     /// Puts `words` at `PUSHBUFFER + offset` and a GPFIFO entry for them at
@@ -1422,6 +1437,115 @@ mod tests {
         assert_eq!(context.run(&surveyed).unwrap(), Outcome::Idle);
         assert_eq!(syncpoints.get(3), Some(1));
         assert_eq!(notes.lock().unwrap().len(), 1);
+    }
+
+    /// What a compute program stored is what the host reads next, with no
+    /// signal between them: a pushbuffer segment at the stored word (as
+    /// deko3d places indirect arguments in the stream), and a semaphore
+    /// the channel acquires. With both renderers, and while a capture
+    /// records the channel.
+    #[test]
+    fn the_host_reads_what_programs_stored() {
+        const PROGRAM: u64 = 0x4000;
+        const QMD: u64 = PROGRAM + 0x200;
+        const CONSTANTS: u64 = PROGRAM + 0x300;
+        const STORED: u64 = 0x5000;
+        const VALUE: u32 = 0x600D;
+        // Binds compute to subchannel 1 and launches the program.
+        const LAUNCH: [u32; 9] = [
+            0x2001_2000,
+            0xB1C0,
+            0x2002_2582,
+            0,
+            PROGRAM as u32,
+            0x2001_20AD,
+            (QMD >> 8) as u32,
+            0x2001_20AF,
+            3,
+        ];
+        let program = [
+            0u64,
+            0x1C00_0006_00D7_FF03, // IADD32I R3, RZ, VALUE
+            0x4C10_8000_0007_FF04, // IADD R4.CC, RZ, c0[0x0]
+            0x4C10_0800_0017_FF05, // IADD.X R5, RZ, c0[0x4]
+            0,
+            0xEEDC_2000_0007_0403, // STG.E [R4], R3
+            0xE300_0000_0007_000F, // EXIT
+            0x50B0_0000_0007_0F00, // NOP
+        ];
+        let file = format!("horizon-emu-host-reads-{}", std::process::id());
+        let path = std::env::temp_dir().join(file);
+        let capture = maxwell::capture::Capture::create(&path).unwrap();
+        for (kind, captured) in [
+            (RendererKind::Software, false),
+            (RendererKind::Metal, false),
+            (RendererKind::Metal, true),
+        ] {
+            if kind == RendererKind::Metal && !maxwell::metal::available() {
+                continue;
+            }
+            let syncpoints = Syncpoints::default();
+            let set_up = || {
+                let bus = TestBus::default();
+                let mut engines: Box<dyn Engines> = Box::new(maxwell::Channel::with_renderer(kind));
+                if captured {
+                    engines = capture.record(&[], engines);
+                }
+                let context = channel_of(&bus, engines);
+                for page in [PROGRAM, STORED] {
+                    bus.page(TABLE + (page >> 12) * 8, IOVA | (0x10_0000 + page));
+                }
+                let put = |address: u64, value| bus.put(IOVA | (0x10_0000 + address), value);
+                for (at, word) in (0..).step_by(8).zip(program) {
+                    put(PROGRAM + at, word as u32);
+                    put(PROGRAM + at + 4, (word >> 32) as u32);
+                }
+                // QMD 01_07: one block of one thread, constant buffer 0
+                // (0x100 bytes), which holds the stored word's address and
+                // size.
+                for (word, value) in [
+                    (12, 1),
+                    (13, 1 << 16 | 1),
+                    (18, 1 << 16 | 0x17),
+                    (19, 1 << 16 | 1),
+                    (20, 1),
+                    (29, CONSTANTS as u32),
+                    (30, 0x100 << 15),
+                ] {
+                    put(QMD + word * 4, value);
+                }
+                put(CONSTANTS, STORED as u32);
+                put(CONSTANTS + 8, 4);
+                (bus, context)
+            };
+
+            // SEMAPHOREA to C, whose last argument, the payload, is the
+            // segment at the stored word; then a release of it.
+            let (bus, mut context) = set_up();
+            let words = [&LAUNCH[..], &[0x2003_0004, 0, SEMAPHORE as u32]].concat();
+            submit(&bus, 0, 0, &words);
+            bus.put(IOVA | (0x10_0000 + RING + 8), STORED as u32);
+            bus.put(IOVA | (0x10_0000 + RING + 12), 1 << 10);
+            submit(&bus, 2, 0x100, &[0x2001_0007, 0x0100_0002]);
+            assert_eq!(run(&mut context, &bus, &syncpoints), Outcome::Idle);
+            let released = bus.get(IOVA | (0x10_0000 + SEMAPHORE));
+            assert_eq!(
+                released, VALUE,
+                "{kind:?}, captured {captured}: the segment"
+            );
+
+            // An acquire of the stored word.
+            let (bus, mut context) = set_up();
+            let words = [&LAUNCH[..], &[0x2004_0004, 0, STORED as u32, VALUE, 1]].concat();
+            submit(&bus, 0, 0, &words);
+            let outcome = run(&mut context, &bus, &syncpoints);
+            assert_eq!(
+                outcome,
+                Outcome::Idle,
+                "{kind:?}, captured {captured}: the acquire"
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// A refusal carries the memory fault behind it, and no other: a

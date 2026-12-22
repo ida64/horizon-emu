@@ -252,6 +252,14 @@ impl PictureInfo {
         Err(format!("H.264: {refusal} is not modeled"))
     }
 
+    /// Surface indices of the pictures in the DPB marked as used for
+    /// reference; a frame that does not exist has none.
+    pub fn reference_surfaces(&self) -> impl Iterator<Item = u32> {
+        (self.dpb.iter())
+            .filter(|entry| entry.state != 0 && !entry.not_existing)
+            .map(|entry| entry.index)
+    }
+
     /// Frames in the DPB marked as used for reference.
     pub fn reference_frames(&self) -> u32 {
         self.dpb.iter().filter(|entry| entry.state != 0).count() as u32
@@ -501,9 +509,9 @@ impl BitReader<'_> {
     }
 }
 
-/// `pic_parameter_set_id` of a slice NAL unit (third field of its header,
-/// §7.3.3).
-pub fn slice_pps_id(slice: &[u8]) -> Option<u32> {
+/// `slice_type` and `pic_parameter_set_id` of a slice NAL unit (second and
+/// third field of its header, §7.3.3).
+pub fn slice_header(slice: &[u8]) -> Option<(u32, u32)> {
     // Remove emulation prevention from enough of the header.
     let mut rbsp = Vec::new();
     let mut zeros = 0;
@@ -520,8 +528,13 @@ pub fn slice_pps_id(slice: &[u8]) -> Option<u32> {
         at: 0,
     };
     reader.ue()?; // first_mb_in_slice
-    reader.ue()?; // slice_type
-    reader.ue()
+    Some((reader.ue()?, reader.ue()?))
+}
+
+/// Whether a slice NAL unit is predicted from no other picture: an I or SI
+/// slice (Table 7-6: `slice_type` 2 and 4, or 7 and 9).
+pub fn is_intra(slice: &[u8]) -> bool {
+    slice_header(slice).is_some_and(|(slice_type, _)| matches!(slice_type % 5, 2 | 4))
 }
 
 #[cfg(test)]
@@ -763,7 +776,8 @@ mod tests {
         stream.extend([0, 0, 1, 0x0b, 0, 0, 0, 0, 0, 0, 1, 0x0b, 0, 0, 0, 0]);
         assert_eq!(slices(&stream).unwrap(), [&slice[..]]);
         // first_mb_in_slice 0 (1), slice_type 5 (00110), pps 0 (1): 0x9a.
-        assert_eq!(slice_pps_id(&slice), Some(0));
+        assert_eq!(slice_header(&slice), Some((5, 0)));
+        assert!(!is_intra(&slice));
         assert!(slices(&[0, 0, 1, 0x67, 1]).is_err());
         assert!(slices(&[0, 0, 1, 0x0b]).is_err());
     }

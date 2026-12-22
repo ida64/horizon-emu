@@ -168,6 +168,20 @@ pub trait Engines: Send {
         Ok(())
     }
 
+    /// The pushbuffer executor is about to read `length` bytes of guest
+    /// memory at GPU address `address` itself (a pushbuffer segment, a
+    /// semaphore it acquires), past the memory the engines are given: what
+    /// earlier calls wrote there is made visible first, with no signal.
+    /// Engines that write memory as they go have nothing to do.
+    fn before_host_read(
+        &mut self,
+        _memory: &dyn GpuMemory,
+        _address: u64,
+        _length: usize,
+    ) -> Result<(), Unmodeled> {
+        Ok(())
+    }
+
     /// Someone outside the channel is about to look at guest-physical
     /// `start..end` (the DRAM read guard's hook, [`crate::memory`]): what
     /// the engines hold of memory there they guarded is written back.
@@ -613,6 +627,24 @@ impl Engines for Channel {
         Ok(())
     }
 
+    /// Draws held back belong to the work before, and may store there.
+    fn before_host_read(
+        &mut self,
+        memory: &dyn GpuMemory,
+        address: u64,
+        length: usize,
+    ) -> Result<(), Unmodeled> {
+        self.draw_held(memory)?;
+        let tracked = resources::Tracked {
+            memory,
+            writes: &self.hooks.writes,
+        };
+        match &self.hooks.metal {
+            Some(renderer) => renderer.before_access(&tracked, &self.hooks.writes, address, length),
+            None => Ok(()),
+        }
+    }
+
     fn settle(&mut self, memory: &dyn GpuMemory) -> Result<(), Unmodeled> {
         self.draw_held(memory)?;
         let tracked = resources::Tracked {
@@ -620,7 +652,7 @@ impl Engines for Channel {
             writes: &self.hooks.writes,
         };
         if let Some(renderer) = &self.hooks.metal {
-            renderer.settle(&tracked, &self.hooks.writes)?;
+            renderer.settle_for_snapshot(&tracked, &self.hooks.writes)?;
         }
         self.hooks.writes.synchronize();
         Ok(())

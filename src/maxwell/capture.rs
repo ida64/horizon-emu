@@ -23,7 +23,8 @@
 //!   microseconds since the capture started `u64`; subchannel [`FLUSH`]
 //!   records a call of [`Engines::flush`] instead;
 //! - `R` channel `u32`, address `u64`, length `u32`, then the bytes: a read
-//!   made during the preceding call of that channel.
+//!   made during the preceding call of that channel, or between that and
+//!   its next one ([`Engines::before_host_read`]).
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -269,6 +270,24 @@ impl Engines for Recorder {
             shadow: &self.shadow,
         };
         self.inner.flush(&observed)
+    }
+
+    /// Not recorded as a call: a replay has the words the host read in its
+    /// call records, and what is written back here it writes back when an
+    /// engine next needs it.
+    fn before_host_read(
+        &mut self,
+        memory: &dyn GpuMemory,
+        address: u64,
+        length: usize,
+    ) -> Result<(), Unmodeled> {
+        let observed = Observed {
+            memory,
+            capture: &self.capture,
+            channel: self.channel,
+            shadow: &self.shadow,
+        };
+        self.inner.before_host_read(&observed, address, length)
     }
 
     fn settle(&mut self, memory: &dyn GpuMemory) -> Result<(), Unmodeled> {

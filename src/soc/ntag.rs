@@ -10,7 +10,14 @@
 //! ("NTAG213/215/216", rev. 3.2, sections 8.5, 8.8 and 10); a dump is that
 //! memory as it lies, byte for byte.
 //!
-//! Nothing here knows what an amiibo is: what the pages hold, their
+//! All but the password: a tag answers zeros for it and for its
+//! acknowledge (8.8.1), so a dump read off one has zeros there, which say
+//! only that the password is not known. \[assumption\] The tag is then an
+//! amiibo, whose password follows from its serial number. The memory keeps
+//! the zeros, and so does the file writes are saved to: it stays what
+//! reading the tag gives.
+//!
+//! Nothing else here knows what an amiibo is: what the pages hold, their
 //! encryption and their signatures are for the console's software to make
 //! sense of.
 
@@ -57,6 +64,21 @@ const WRITE: u8 = 0xA2;
 const PWD_AUTH: u8 = 0x1B;
 const READ_SIG: u8 = 0x3C;
 
+/// The password of the amiibo with serial number `uid`, as public amiibo
+/// tools derive it (proxmark3, `ul_ev1_pwdgenB`).
+pub(super) fn amiibo_password(uid: [u8; 7]) -> [u8; 4] {
+    [
+        0xAA ^ uid[1] ^ uid[3],
+        0x55 ^ uid[2] ^ uid[4],
+        0xAA ^ uid[3] ^ uid[5],
+        0x55 ^ uid[4] ^ uid[6],
+    ]
+}
+
+/// The acknowledge of every amiibo's password (proxmark3,
+/// `ul_ev1_packgenB`).
+const AMIIBO_PACK: [u8; 2] = [0x80, 0x80];
+
 /// One NTAG215, with the file its memory came from if writes go back to it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ntag215 {
@@ -65,6 +87,9 @@ pub struct Ntag215 {
     /// READ_SIG answers. A dump of the 540 bytes of memory does not hold
     /// it, so a tag made from one has none: 32 zero bytes.
     signature: [u8; 32],
+    /// The dump had zeros for the password and none has been written since:
+    /// the tag's is not in its memory.
+    password_unknown: bool,
     /// PWD_AUTH has succeeded since the tag came into the field.
     authenticated: bool,
     /// Where writes are saved, when the user asked for that.
@@ -89,6 +114,7 @@ impl Ntag215 {
         Ok(Self {
             memory: dump.to_vec(),
             signature: [0; 32],
+            password_unknown: dump[PWD * 4..PWD * 4 + 4] == [0; 4],
             authenticated: false,
             file: None,
         })
@@ -223,18 +249,30 @@ impl Ntag215 {
                             *byte |= new;
                         }
                     }
-                    _ => self.memory[at..at + 4].copy_from_slice(&data),
+                    _ => {
+                        self.memory[at..at + 4].copy_from_slice(&data);
+                        self.password_unknown &= page != PWD;
+                    }
                 }
                 Ok(Vec::new())
             }
             // The password against PWD; PACK answers a success (data
-            // sheet, 10.7). The limit on failed attempts is not modeled.
+            // sheet, 10.7). An amiibo's stand in for those the dump lacks.
+            // The limit on failed attempts is not modeled.
             [PWD_AUTH, a, b, c, d] => {
-                if [a, b, c, d] != self.page(PWD) {
+                let matches = if self.password_unknown {
+                    [a, b, c, d] == amiibo_password(self.uid())
+                } else {
+                    [a, b, c, d] == self.page(PWD)
+                };
+                if !matches {
                     return Err(Nak::AuthenticationFailed);
                 }
                 self.authenticated = true;
-                Ok(self.page(PACK)[..2].to_vec())
+                match self.page(PACK) {
+                    [0, 0, ..] if self.password_unknown => Ok(AMIIBO_PACK.to_vec()),
+                    pack => Ok(pack[..2].to_vec()),
+                }
             }
             [READ_SIG, 0x00] => Ok(self.signature.to_vec()),
             _ => Err(Nak::InvalidArgument),
@@ -261,6 +299,26 @@ pub(crate) mod tests {
         memory[CFG1 * 4 + 1] = 0x05;
         memory[PWD * 4..PWD * 4 + 4].copy_from_slice(&[0xFF; 4]);
         Ntag215::from_dump(&memory).unwrap()
+    }
+
+    /// What reading an amiibo gives: its lock bytes, capability container
+    /// and configuration (3dbrew, "Amiibo", page layout), under which
+    /// writing any page from 4 on takes the password, and zeros for the
+    /// password and its acknowledge.
+    pub(crate) fn amiibo_dump(uid: [u8; 7]) -> Vec<u8> {
+        let mut dump = blank(uid).dump().to_vec();
+        for (page, bytes) in [
+            (3, [0xF1, 0x10, 0xFF, 0xEE]),
+            (DYNAMIC_LOCK, [0x01, 0x00, 0x0F, 0xBD]),
+            (CFG0, [0x00, 0x00, 0x00, 0x04]),
+            (CFG1, [0x5F, 0x00, 0x00, 0x00]),
+            (PWD, [0; 4]),
+            (PACK, [0; 4]),
+        ] {
+            dump[page * 4..page * 4 + 4].copy_from_slice(&bytes);
+        }
+        dump[10..12].copy_from_slice(&[0x0F, 0xE0]);
+        dump
     }
 
     const UID: [u8; 7] = [0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
@@ -336,5 +394,31 @@ pub(crate) mod tests {
             [0x80, 0x80]
         );
         tag.command(&[WRITE, 4, 0, 0, 0, 0]).unwrap();
+    }
+
+    #[test]
+    fn a_password_the_dump_lacks_is_the_amiibo_one_until_one_is_written() {
+        // AA^11^33, 55^22^44, AA^33^55, 55^44^66.
+        const DERIVED: [u8; 5] = [PWD_AUTH, 0x88, 0x33, 0xCC, 0x77];
+        let dump = amiibo_dump(UID);
+        let mut tag = Ntag215::from_dump(&dump).unwrap();
+        assert_eq!(
+            tag.command(&[PWD_AUTH, 0, 0, 0, 0]),
+            Err(Nak::AuthenticationFailed)
+        );
+        assert_eq!(tag.command(&DERIVED).unwrap(), [0x80, 0x80]);
+        assert_eq!(tag.dump(), dump);
+        // One written to the tag is its password from then on, even zeros.
+        tag.command(&[WRITE, 0x86, 0x12, 0x34, 0, 0]).unwrap();
+        assert_eq!(tag.command(&DERIVED).unwrap(), [0x12, 0x34]);
+        tag.command(&[WRITE, 0x85, 0, 0, 0, 0]).unwrap();
+        assert_eq!(tag.command(&DERIVED), Err(Nak::AuthenticationFailed));
+        assert_eq!(tag.command(&[PWD_AUTH, 0, 0, 0, 0]).unwrap(), [0x12, 0x34]);
+        // So is one the dump has, with the acknowledge next to it.
+        let mut dump = dump;
+        dump[PWD * 4..PWD * 4 + 4].copy_from_slice(&[1, 2, 3, 4]);
+        let mut tag = Ntag215::from_dump(&dump).unwrap();
+        assert_eq!(tag.command(&DERIVED), Err(Nak::AuthenticationFailed));
+        assert_eq!(tag.command(&[PWD_AUTH, 1, 2, 3, 4]).unwrap(), [0, 0]);
     }
 }

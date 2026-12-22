@@ -12,20 +12,25 @@ use super::super::texture::{Tic, Tsc};
 
 /// The Metal pixel format with the same bytes per pixel and component
 /// layout as `format` (the linear form for sRGB formats; see [`srgb`]).
-/// Formats with an unused component (X8, X16, X32) and A1R5G5B5 are not
-/// mapped: Metal has no format writing their filler the way the guest
-/// format defines it.
+/// Metal has no format with an unused component: one of X8, X16 or X32
+/// ([`ColorFormat::alpha_unused`]) is that with alpha in its place, blended
+/// as [`opaque_blend`] says. Its bits, which hardware leaves unspecified,
+/// get the alpha a draw writes, as in the software renderer, except that
+/// a blend of alpha reads them, and a draw that masks alpha keeps them
+/// [known difference: there alpha counts as 1]. The formats filling a
+/// field with zeros or ones (Z8, O8) and the 16-bit ones with one bit of
+/// alpha are not mapped.
 pub fn pixel_format(format: ColorFormat) -> Option<MTLPixelFormat> {
     use ColorFormat::*;
     Some(match format {
-        Rgba32Float => MTLPixelFormat::RGBA32Float,
+        Rgba32Float | Rgbx32Float => MTLPixelFormat::RGBA32Float,
         Rgba16Unorm => MTLPixelFormat::RGBA16Unorm,
         Rgba16Snorm => MTLPixelFormat::RGBA16Snorm,
-        Rgba16Float => MTLPixelFormat::RGBA16Float,
+        Rgba16Float | Rgbx16Float => MTLPixelFormat::RGBA16Float,
         Rg32Float => MTLPixelFormat::RG32Float,
-        Bgra8Unorm | Bgra8Srgb => MTLPixelFormat::BGRA8Unorm,
+        Bgra8Unorm | Bgra8Srgb | Bgrx8Unorm | Bgrx8Srgb => MTLPixelFormat::BGRA8Unorm,
         Rgb10A2Unorm => MTLPixelFormat::RGB10A2Unorm,
-        Rgba8Unorm | Rgba8Srgb => MTLPixelFormat::RGBA8Unorm,
+        Rgba8Unorm | Rgba8Srgb | Rgbx8Unorm | Rgbx8Srgb => MTLPixelFormat::RGBA8Unorm,
         Rgba8Snorm => MTLPixelFormat::RGBA8Snorm,
         Rg16Unorm => MTLPixelFormat::RG16Unorm,
         Rg16Snorm => MTLPixelFormat::RG16Snorm,
@@ -92,6 +97,29 @@ pub fn check_blend(blend: &Blend) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The blend that gives the colors `blend` gives where the target's alpha
+/// is 1, whatever the target holds for it.
+pub fn opaque_blend(blend: Blend) -> Blend {
+    let color = |factor| match factor {
+        Factor::DestinationAlpha => Factor::One,
+        // Saturate: min(As, 1 - 1), As not being negative.
+        Factor::OneMinusDestinationAlpha | Factor::SourceAlphaSaturate => Factor::Zero,
+        other => other,
+    };
+    let alpha = |factor| match factor {
+        Factor::DestinationAlpha | Factor::DestinationColor => Factor::One,
+        Factor::OneMinusDestinationAlpha | Factor::OneMinusDestinationColor => Factor::Zero,
+        other => other,
+    };
+    Blend {
+        color_source: color(blend.color_source),
+        color_destination: color(blend.color_destination),
+        alpha_source: alpha(blend.alpha_source),
+        alpha_destination: alpha(blend.alpha_destination),
+        ..blend
+    }
 }
 
 /// The Metal border color equal to the sampler's, if there is one

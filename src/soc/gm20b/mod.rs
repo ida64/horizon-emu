@@ -56,7 +56,7 @@ pub mod pushbuffer;
 
 use std::{
     collections::HashMap,
-    ops::Range,
+    ops::{Deref, DerefMut, Range},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -77,6 +77,7 @@ use crate::{
     bus::{MmioDevice, NoState},
     clock::GuestClock,
     maxwell::{self, Engines, Unmodeled},
+    memory::{Exempt, exempt},
     snapshot::{Snapshot, SnapshotError, decode, encode},
 };
 
@@ -322,10 +323,29 @@ pub struct Gm20b {
     worker: Option<JoinHandle<()>>,
 }
 
+/// What the GPU's windows, its worker and its hooks share.
+///
+/// A snapshot and a look at guarded memory have the channels' engines
+/// write back with [`Shared::state`] held, which keeps the worker from
+/// starting a channel meanwhile. What the engines do then can come back
+/// here on the same thread: a read of guarded memory calls the read
+/// guard's hook ([`Shared::reveal`]), and a release they held back changes
+/// a syncpoint, whose watcher is [`Shared::kick`]. So nothing that runs
+/// with the state held may take it:
+///
+/// * Memory is read under it only exempt from the read guard.
+///   [`Shared::lock`], the one way to the state, sees to that. What is
+///   read needs no hook: the engines bring what they hold up to date
+///   themselves, and the rest is the driver's (page tables, instance
+///   blocks, runlists, USERD), which no engine holds.
+/// * A kick takes [`Shared::wake`] alone. That lock is the innermost: it
+///   may be taken with any other held, and none is taken with it held.
 struct Shared {
+    /// Taken through [`Shared::lock`].
     state: Mutex<State>,
+    wake: Mutex<Wake>,
     /// The worker waits here for work.
-    wake: Condvar,
+    woken: Condvar,
     /// The worker announces here that it left a channel.
     left: Condvar,
     /// Asks the worker to stop the channel it executes between methods.
@@ -358,16 +378,43 @@ struct State {
     holding: Option<usize>,
     /// Why the GPU stopped.
     failure: Option<String>,
-    kicked: bool,
-    stop: bool,
     lines: (bool, bool),
     /// The BAR1 address space as last read: `bus_bar1_block`, the TLB's
     /// count of invalidations then, and the space ([`Shared::bar1`]).
     bar1: Option<(u32, u64, AddressSpace)>,
+}
+
+/// What wakes the worker.
+#[derive(Default)]
+struct Wake {
+    /// There may be work since the worker last began to look.
+    kicked: bool,
+    stop: bool,
     /// The host waits with nothing to look at again by itself: every
     /// runnable channel is idle or waits for a syncpoint. Only a GP_PUT
     /// write then gives it work through BAR1 ([`Shared::written`]).
     asleep: bool,
+}
+
+/// The state, locked ([`Shared::lock`]), and this thread's reads exempt
+/// from the DRAM read guard as long as it is.
+struct Held<'a> {
+    state: MutexGuard<'a, State>,
+    _exempt: Exempt,
+}
+
+impl Deref for Held<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
 }
 
 impl Gm20b {
@@ -410,13 +457,11 @@ impl Gm20b {
                 method_init_at: HashMap::new(),
                 holding: None,
                 failure: None,
-                kicked: false,
-                stop: false,
                 lines: (false, false),
                 bar1: None,
-                asleep: false,
             }),
-            wake: Condvar::new(),
+            wake: Mutex::default(),
+            woken: Condvar::new(),
             left: Condvar::new(),
             attention: AtomicBool::new(false),
             bus,
@@ -445,7 +490,7 @@ impl Gm20b {
                 .spawn(move || {
                     // The channels' engines bring memory up to date
                     // themselves before they read it.
-                    let _exempt = crate::memory::exempt();
+                    let _exempt = exempt();
                     shared.work()
                 })
                 .expect("the GPU host thread starts")
@@ -481,7 +526,7 @@ impl Gm20b {
     /// One line per bound channel: ID, enable and runlist state, and where
     /// its command stream stands (for `--verbose` run reports).
     pub fn channels(&self) -> Vec<String> {
-        let state = self.shared.state.lock().unwrap();
+        let state = self.shared.lock();
         let fifo = &state.fifo;
         let bus = self.shared.bus.as_ref();
         let mut lines: Vec<String> = fifo
@@ -528,8 +573,8 @@ impl Gm20b {
 
 impl Drop for Gm20b {
     fn drop(&mut self) {
-        self.shared.state.lock().unwrap().stop = true;
-        self.shared.wake.notify_all();
+        self.shared.wake.lock().unwrap().stop = true;
+        self.shared.woken.notify_one();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -571,11 +616,7 @@ impl Snapshot for Gm20b {
                 "the GPU while guest time runs: its host would start channels again".into(),
             ));
         }
-        let mut state = shared.state.lock().unwrap();
-        while state.fifo.executing.is_some() {
-            shared.attention.store(true, Ordering::SeqCst);
-            state = shared.left.wait(state).unwrap();
-        }
+        let mut state = shared.at_rest();
         if state.failure.is_some() {
             return Ok(());
         }
@@ -599,7 +640,7 @@ impl Snapshot for Gm20b {
     }
 
     fn save(&self) -> Result<Vec<u8>, SnapshotError> {
-        let state = self.shared.state.lock().unwrap();
+        let state = self.shared.lock();
         if state.fifo.executing.is_some() {
             return Err(SnapshotError::Unsupported(
                 "the GPU while its host executes a channel (not quiesced)".into(),
@@ -663,7 +704,7 @@ impl Snapshot for Gm20b {
                 "GM20B: channel IDs outside the CCSR table".into(),
             ));
         }
-        let mut state = shared.state.lock().unwrap();
+        let mut state = shared.lock();
         if state.fifo.executing.is_some() {
             return Err(SnapshotError::Unsupported(
                 "the GPU while its host executes a channel".into(),
@@ -697,9 +738,8 @@ impl Snapshot for Gm20b {
         state.holding = saved.holding;
         state.failure = saved.failure;
         state.lines = saved.lines;
-        state.kicked = true;
         shared.attention.store(false, Ordering::SeqCst);
-        shared.wake.notify_all();
+        shared.kick();
         Ok(())
     }
 }
@@ -710,8 +750,6 @@ struct Bar1(Arc<Shared>);
 impl MmioDevice for Bar0 {
     fn read(&self, _core: usize, offset: u64, size: u8) -> Option<u64> {
         let offset = word(offset, size)? as u32;
-        // The state is held: a read guard's hook would wait for it.
-        let _exempt = crate::memory::exempt();
         let mut state = self.0.usable()?;
         let value = state.read(&self.0, offset);
         self.0.refuse(value).map(u64::from)
@@ -719,7 +757,6 @@ impl MmioDevice for Bar0 {
 
     fn write(&self, _core: usize, offset: u64, size: u8, value: u64) -> Option<()> {
         let offset = word(offset, size)? as u32;
-        let _exempt = crate::memory::exempt();
         let mut state = self.0.usable()?;
         let done = state.write(&self.0, offset, value as u32);
         // Among the writes, the MMU invalidates after a page table change.
@@ -776,9 +813,29 @@ impl MmioDevice for Bar1 {
 }
 
 impl Shared {
+    /// The state, for whatever keeps to the rule of [`Shared`].
+    fn lock(&self) -> Held<'_> {
+        let _exempt = exempt();
+        Held {
+            state: self.state.lock().unwrap(),
+            _exempt,
+        }
+    }
+
+    /// The state with no channel executing: the one being executed stops
+    /// between methods, as for a preemption.
+    fn at_rest(&self) -> Held<'_> {
+        let mut held = self.lock();
+        while held.fifo.executing.is_some() {
+            self.attention.store(true, Ordering::SeqCst);
+            held.state = self.left.wait(held.state).unwrap();
+        }
+        held
+    }
+
     /// The state, unless the GPU has stopped.
-    fn usable(&self) -> Option<MutexGuard<'_, State>> {
-        let state = self.state.lock().unwrap();
+    fn usable(&self) -> Option<Held<'_>> {
+        let state = self.lock();
         if let Some(failure) = &state.failure {
             self.notes.add(format!("GM20B stopped earlier: {failure}"));
             return None;
@@ -821,14 +878,16 @@ impl Shared {
         let space =
             AddressSpace::from_instance(self.bus.as_ref(), u64::from(block & BAR1_POINTER) << 12)?;
         if let Some(invalidations) = invalidations {
-            self.state.lock().unwrap().bar1 = Some((block, invalidations, space));
+            self.lock().bar1 = Some((block, invalidations, space));
         }
         Ok(space)
     }
 
+    /// There may be work: the worker looks again, also if it is only about
+    /// to wait. May be called with the state held (see [`Shared`]).
     fn kick(&self) {
-        self.state.lock().unwrap().kicked = true;
-        self.wake.notify_one();
+        self.wake.lock().unwrap().kicked = true;
+        self.woken.notify_one();
     }
 
     /// The CPU wrote bus addresses `first..=last` through BAR1. The host
@@ -836,8 +895,9 @@ impl Shared {
     /// channel's GP_PUT: no memory write moves an idle channel's GP_GET
     /// or a syncpoint.
     fn written(&self, first: u64, last: u64) {
-        let mut state = self.state.lock().unwrap();
-        if state.asleep
+        let state = self.lock();
+        let asleep = self.wake.lock().unwrap().asleep;
+        if asleep
             && !state.fifo.contexts.values().any(|context| {
                 let at = context.gp_put_at();
                 first < at + 4 && at <= last
@@ -845,8 +905,7 @@ impl Shared {
         {
             return;
         }
-        state.kicked = true;
-        self.wake.notify_one();
+        self.kick();
     }
 
     fn update_lines(&self, state: &mut State) {
@@ -866,11 +925,7 @@ impl Shared {
 
     /// [`Gm20b::read_hook`].
     fn reveal(&self, start: u64, end: u64) {
-        let mut state = self.state.lock().unwrap();
-        while state.fifo.executing.is_some() {
-            self.attention.store(true, Ordering::SeqCst);
-            state = self.left.wait(state).unwrap();
-        }
+        let mut state = self.at_rest();
         if state.failure.is_some() {
             return;
         }
@@ -896,30 +951,30 @@ impl Shared {
     /// guest time runs. While the machine is paused it starts nothing; a
     /// kick that arrived meanwhile is served once time runs again.
     fn work(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut wake = self.wake.lock().unwrap();
         loop {
-            if state.stop {
+            if wake.stop {
                 return;
             }
             if self.clock.is_paused() {
-                state = self.wake.wait_timeout(state, PAUSED_POLL).unwrap().0;
+                wake = self.woken.wait_timeout(wake, PAUSED_POLL).unwrap().0;
                 continue;
             }
-            state.kicked = false;
-            drop(state);
+            wake.kicked = false;
+            drop(wake);
             let polled = self.service();
-            state = self.state.lock().unwrap();
-            if state.stop || state.kicked {
+            wake = self.wake.lock().unwrap();
+            if wake.stop || wake.kicked {
                 continue;
             }
             // A syncpoint wait is woken by the change (a kick).
-            state = if polled {
-                self.wake.wait_timeout(state, WAIT_POLL).unwrap().0
+            wake = if polled {
+                self.woken.wait_timeout(wake, WAIT_POLL).unwrap().0
             } else {
-                state.asleep = true;
-                let mut state = self.wake.wait(state).unwrap();
-                state.asleep = false;
-                state
+                wake.asleep = true;
+                let mut wake = self.woken.wait(wake).unwrap();
+                wake.asleep = false;
+                wake
             };
         }
     }
@@ -931,14 +986,14 @@ impl Shared {
         let mut polled = false;
         let mut done: Vec<usize> = Vec::new();
         loop {
-            let mut state = self.state.lock().unwrap();
-            if state.failure.is_some() || state.stop {
+            let mut state = self.lock();
+            if state.failure.is_some() || self.wake.lock().unwrap().stop {
                 return false;
             }
             // Paused: no channel starts (checked under the lock that
             // `quiesce` takes, so none starts after it looked).
             if self.clock.is_paused() {
-                state.kicked = true;
+                self.kick();
                 return false;
             }
             let fifo = &state.fifo;
@@ -980,7 +1035,7 @@ impl Shared {
                 survey: self.notes.survey(),
                 note: &|what| self.notes.add(format!("GM20B: channel {chid}: {what}")),
             });
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.lock();
             if let Ok(outcome) = &outcome {
                 context.last = Some(*outcome);
             }
@@ -998,7 +1053,7 @@ impl Shared {
                         state.holding = Some(chid);
                     }
                 }
-                Ok(Outcome::Interrupted) => state.kicked = true,
+                Ok(Outcome::Interrupted) => self.kick(),
                 Err(Unmodeled(what)) => {
                     let what = format!("channel {chid}: {what}");
                     self.fail(&mut state, Unmodeled(what));
@@ -1254,34 +1309,63 @@ impl State {
 
     /// Something the host acts on changed: the worker leaves the channel
     /// it executes and looks again.
-    fn wake_host(&mut self, shared: &Shared) {
+    fn wake_host(&self, shared: &Shared) {
         if self.fifo.executing.is_some() {
             shared.attention.store(true, Ordering::SeqCst);
         }
-        self.kicked = true;
-        shared.wake.notify_one();
+        shared.kick();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::atomic::AtomicBool, time::Instant};
+    use std::{
+        sync::{atomic::AtomicBool, mpsc},
+        time::Instant,
+    };
 
     use super::{mmu::tests::TestBus, *};
-    use crate::maxwell::GpuMemory;
+    use crate::{
+        maxwell::{GpuMemory, Release, RendererKind},
+        memory::{DramGuard, GuestRam},
+    };
 
     const IOVA: u64 = mmu::SMMU_BIT;
 
-    /// Shares a [`TestBus`] between the device and the test.
-    struct SharedBus(Arc<TestBus>);
+    /// Shares a [`TestBus`] between the device and the test. The IOVAs
+    /// `dram` spans, if there is one, are that block instead: memory with
+    /// a read guard.
+    struct SharedBus {
+        bus: Arc<TestBus>,
+        dram: Option<Arc<GuestRam>>,
+    }
+
+    impl SharedBus {
+        fn dram(&self, address: u64) -> Option<(&Arc<GuestRam>, u64)> {
+            let ram = self.dram.as_ref()?;
+            let at = address & !IOVA;
+            (at.checked_sub(ram.base())? < ram.size() as u64).then_some((ram, at))
+        }
+    }
 
     impl BusMemory for SharedBus {
         fn read(&self, address: u64, buffer: &mut [u8]) -> Option<()> {
-            self.0.read(address, buffer)
+            match self.dram(address) {
+                Some((ram, at)) => ram.read(at, buffer),
+                None => self.bus.read(address, buffer),
+            }
         }
 
         fn write(&self, address: u64, data: &[u8]) -> Option<()> {
-            self.0.write(address, data)
+            match self.dram(address) {
+                Some((ram, at)) => ram.write(at, data),
+                None => self.bus.write(address, data),
+            }
+        }
+
+        fn guard(&self, address: u64, len: usize) -> Option<DramGuard> {
+            let (ram, at) = self.dram(address)?;
+            ram.guard(at, len)
         }
     }
 
@@ -1329,11 +1413,40 @@ mod tests {
             syncpoints: Arc<Syncpoints>,
             engines: EngineFactory,
         ) -> Self {
+            Self::with_dram(None, bus, clock, syncpoints, engines)
+        }
+
+        /// A GPU for which the 64 KiB from the USERD page on (see
+        /// [`Self::channel`]) are DRAM whose read guard has the GPU's hook.
+        fn guarded(engines: EngineFactory) -> (Self, Arc<GuestRam>) {
+            let ram = Arc::new(GuestRam::new(0x7_0000, 0x1_0000).unwrap());
+            ram.watch_writes(0x4000, |_, _, _| true);
+            let bench = Self::with_dram(
+                Some(Arc::clone(&ram)),
+                Arc::default(),
+                Arc::new(GuestClock::new()),
+                Arc::default(),
+                engines,
+            );
+            ram.set_read_hook(bench.gpu.read_hook());
+            (bench, ram)
+        }
+
+        fn with_dram(
+            dram: Option<Arc<GuestRam>>,
+            bus: Arc<TestBus>,
+            clock: Arc<GuestClock>,
+            syncpoints: Arc<Syncpoints>,
+            engines: EngineFactory,
+        ) -> Self {
             let notes: Arc<Notes> = Arc::default();
             let nonstall = Arc::new(AtomicBool::new(false));
             let line = Arc::clone(&nonstall);
             let gpu = Gm20b::with_bus(
-                Box::new(SharedBus(Arc::clone(&bus))),
+                Box::new(SharedBus {
+                    bus: Arc::clone(&bus),
+                    dram,
+                }),
                 Arc::clone(&syncpoints),
                 [
                     Box::new(|_| {}),
@@ -1424,6 +1537,22 @@ mod tests {
                 thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+
+    /// Runs `call` on a thread of its own; [`finished`] has its result.
+    fn started<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || done.send(call()));
+        result
+    }
+
+    /// What a call [`started`] returned, waiting up to five seconds. One
+    /// that hangs is left behind: it must own a share of the bench, whose
+    /// drop would wait for the lock it holds.
+    fn finished<T>(what: &str, result: &mpsc::Receiver<T>) -> T {
+        result
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|error| panic!("{what}: {error}"))
     }
 
     #[test]
@@ -1667,13 +1796,15 @@ mod tests {
         ]);
         // Asleep with no kick pending, the channel's context loaded.
         let asleep = || {
-            let state = bench.gpu.shared.state.lock().unwrap();
-            state.asleep && !state.kicked && !state.fifo.contexts.is_empty()
+            let shared = &bench.gpu.shared;
+            let state = shared.lock();
+            let wake = shared.wake.lock().unwrap();
+            wake.asleep && !wake.kicked && !state.fifo.contexts.is_empty()
         };
         bench.wait_for("asleep with GP_PUT at GP_GET", asleep);
         // Elsewhere in USERD: still asleep, nothing to look at.
         bench.bar1.write(0, 0x1_0080, 4, 7).unwrap();
-        assert!(!bench.gpu.shared.state.lock().unwrap().kicked);
+        assert!(!bench.gpu.shared.wake.lock().unwrap().kicked);
         assert!(asleep());
         bench.bar1.write(0, 0x1_008C, 4, 1).unwrap();
         bench.wait_for("the release before the wait", || {
@@ -1682,5 +1813,238 @@ mod tests {
         bench.wait_for("asleep at the wait", asleep);
         bench.syncpoints.add(0x18, 1);
         bench.wait_for("the release after the wait", || bench.bus.get(release) == 2);
+    }
+
+    /// A syncpoint change that comes while the host goes to sleep over the
+    /// channel waiting for it wakes it all the same: each increment here is
+    /// made as soon as the channel has asked for it.
+    #[test]
+    fn a_change_on_the_way_to_sleep_wakes_the_host() {
+        const ROUNDS: u32 = 200;
+        let bench = Bench::new();
+        bench.bar1_space();
+        // Round n increments syncpoint 0x19, then waits for 0x18 to reach n.
+        let words: Vec<u32> = (1..=ROUNDS)
+            .flat_map(|n| [0x2001_001D, 0x19 << 8 | 1, 0x2002_001C, n, 0x18 << 8])
+            .collect();
+        bench.channel(&words);
+        bench.bar1.write(0, 0x1_008C, 4, 1).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for n in 1..=ROUNDS {
+            while bench.syncpoints.get(0x19) != Some(n) {
+                assert!(Instant::now() < deadline, "round {n}");
+                std::hint::spin_loop();
+            }
+            bench.syncpoints.add(0x18, 1);
+        }
+        bench.wait_for("GP_GET moves on", || {
+            bench.bar1.read(0, 0x1_0088, 4) == Some(1)
+        });
+    }
+
+    /// A color target the Metal renderer keeps, its memory guarded, is
+    /// written back before a snapshot, although that looks at the guarded
+    /// memory first: the channel fetched work since it was rendered, so
+    /// the target is compared with memory.
+    #[test]
+    fn a_snapshot_writes_a_guarded_target_back() {
+        if !maxwell::metal::available() {
+            return;
+        }
+        let (bench, ram) = Bench::guarded(Box::new(|_, _| {
+            let channel = maxwell::Channel::with_renderer(RendererKind::Metal);
+            Ok(Box::new(channel))
+        }));
+        bench.bar1_space();
+        bench.channel(&[
+            // 3D on subchannel 0. Target 0: 16x8 RGBA8, 64 bytes a row, at
+            // VA 0x4000.
+            0x2001_0000,
+            0xB197,
+            0x2007_0200,
+            0,
+            0x4000,
+            64,
+            8,
+            0xD5,
+            1 << 12,
+            1,
+            0x2001_0487,
+            1,
+            0x2002_03FD,
+            16 << 16,
+            8 << 16,
+            // Cleared to (1, 0, 1, 0).
+            0x2004_0360,
+            1.0f32.to_bits(),
+            0,
+            1.0f32.to_bits(),
+            0,
+            0x2001_0674,
+            0xF << 2,
+            // The fence.
+            0x2001_001D,
+            0x18 << 8 | 1,
+        ]);
+        // VA 0x4000 is IOVA 0x74000, in DRAM.
+        bench.bus.page(IOVA | (0xA_0000 + 4 * 8), IOVA | 0x7_4000);
+        bench.bar1.write(0, 0x1_008C, 4, 1).unwrap();
+        bench.wait_for("the fence", || bench.syncpoints.get(0x18) == Some(1));
+        // Ring entry 1 is a NOP.
+        bench.bar1.write(0, 0x1_008C, 4, 2).unwrap();
+        bench.wait_for("GP_GET moves on", || {
+            bench.bar1.read(0, 0x1_0088, 4) == Some(2)
+        });
+        let target = || {
+            let _exempt = exempt();
+            let mut bytes = [0; 16 * 8 * 4];
+            ram.read(0x7_4000, &mut bytes).unwrap();
+            bytes
+        };
+        assert_eq!(target(), [0; 512], "only on the host GPU so far");
+
+        bench.clock.pause();
+        let bench = Arc::new(bench);
+        let quiesced = started({
+            let bench = Arc::clone(&bench);
+            move || bench.gpu.quiesce()
+        });
+        finished("quiesce", &quiesced).unwrap();
+        assert_eq!(target(), [[0xFF, 0, 0xFF, 0]; 128].as_flattened());
+    }
+
+    /// The channel report shows each channel's GP_PUT, also where the page
+    /// holding it is guarded.
+    #[test]
+    fn the_channel_report_reads_guarded_memory() {
+        let (bench, ram) = Bench::guarded(Box::new(|_, _| Ok(Box::new(NoEngines))));
+        bench.bar1_space();
+        bench.channel(&[0x2001_0002, 0]);
+        bench.bar1.write(0, 0x1_008C, 4, 1).unwrap();
+        bench.wait_for("GP_GET moves on", || {
+            bench.bar1.read(0, 0x1_0088, 4) == Some(1)
+        });
+        // Paused, the host does not start the channel again.
+        bench.clock.pause();
+        bench.wait_for("the host rests", || {
+            let state = bench.gpu.shared.state.lock().unwrap();
+            state.fifo.executing.is_none()
+        });
+        let _guard = ram.guard(0x7_0000, 0x1000).unwrap();
+        let bench = Arc::new(bench);
+        let report = started({
+            let bench = Arc::clone(&bench);
+            move || bench.gpu.channels()
+        });
+        let lines = finished("the channel report", &report);
+        assert!(lines[0].contains("GP_GET 1 GP_PUT 1 of 16"), "{lines:?}");
+    }
+
+    /// Engines that hold syncpoint increments back until the channel idles
+    /// or they write back, as the Metal renderer does while the host GPU
+    /// works, and that stay in a method until `go`.
+    struct Holding {
+        syncpoints: Arc<Syncpoints>,
+        held: Vec<u32>,
+        entered: Arc<AtomicBool>,
+        go: Arc<AtomicBool>,
+    }
+
+    impl Engines for Holding {
+        fn call(&mut self, _: u8, _: u32, _: u32, _: &dyn GpuMemory) -> Result<(), Unmodeled> {
+            self.entered.store(true, Ordering::SeqCst);
+            while !self.go.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        }
+
+        fn release(
+            &mut self,
+            _: &dyn GpuMemory,
+            release: Release,
+        ) -> Result<Option<Release>, Unmodeled> {
+            let Release::Increment(index) = release else {
+                return Ok(Some(release));
+            };
+            self.held.push(index);
+            Ok(None)
+        }
+
+        fn idle(&mut self, _: &dyn GpuMemory) -> Result<(), Unmodeled> {
+            for index in self.held.drain(..) {
+                self.syncpoints.add(index as usize, 1);
+            }
+            Ok(())
+        }
+
+        fn settle(&mut self, memory: &dyn GpuMemory) -> Result<(), Unmodeled> {
+            self.idle(memory)
+        }
+
+        fn reveal(&mut self, memory: &dyn GpuMemory, _: u64, _: u64) -> Result<(), Unmodeled> {
+            self.idle(memory)
+        }
+
+        fn save(&self) -> Result<Vec<u8>, SnapshotError> {
+            Ok(Vec::new())
+        }
+
+        fn restore(&mut self, _: &[u8]) -> Result<(), SnapshotError> {
+            Ok(())
+        }
+    }
+
+    /// A snapshot and a look at guarded memory each stop a channel whose
+    /// engines hold a syncpoint increment back: the increment is made,
+    /// the caller goes on, and so does the channel after it.
+    #[test]
+    fn increments_held_back_are_made_for_snapshots_and_readers() {
+        let calls: [(&str, fn(&Bench)); 2] = [
+            ("quiesce", |bench| bench.gpu.quiesce().unwrap()),
+            ("the read hook", |bench| bench.gpu.read_hook()(0, 0x4000)),
+        ];
+        for (what, call) in calls {
+            let syncpoints: Arc<Syncpoints> = Arc::default();
+            let entered: Arc<AtomicBool> = Arc::default();
+            let go: Arc<AtomicBool> = Arc::default();
+            let engines: EngineFactory = {
+                let syncpoints = Arc::clone(&syncpoints);
+                let (entered, go) = (Arc::clone(&entered), Arc::clone(&go));
+                Box::new(move |_, _| {
+                    Ok(Box::new(Holding {
+                        syncpoints: Arc::clone(&syncpoints),
+                        held: Vec::new(),
+                        entered: Arc::clone(&entered),
+                        go: Arc::clone(&go),
+                    }))
+                })
+            };
+            let clock = Arc::new(GuestClock::new());
+            let bench = Arc::new(Bench::on(Arc::default(), clock, syncpoints, engines));
+            bench.bar1_space();
+            // An increment of syncpoint 0x18, the method the engines stay
+            // in, and a NOP, before which the channel stops.
+            bench.channel(&[0x2001_001D, 0x18 << 8 | 1, 0x2001_0040, 0, 0x2001_0002, 0]);
+            bench.bar1.write(0, 0x1_008C, 4, 1).unwrap();
+            bench.wait_for("the engine method", || entered.load(Ordering::SeqCst));
+            // Paused, the host does not start the channel again.
+            bench.clock.pause();
+            let called = started({
+                let bench = Arc::clone(&bench);
+                move || call(&bench)
+            });
+            bench.wait_for("the channel is asked to stop", || {
+                bench.gpu.shared.attention.load(Ordering::SeqCst)
+            });
+            assert_eq!(bench.syncpoints.get(0x18), Some(0), "held back");
+            go.store(true, Ordering::SeqCst);
+            finished(what, &called);
+            assert_eq!(bench.syncpoints.get(0x18), Some(1), "{what}");
+            bench.clock.resume();
+            bench.wait_for("GP_GET moves on", || {
+                bench.bar1.read(0, 0x1_0088, 4) == Some(1)
+            });
+        }
     }
 }

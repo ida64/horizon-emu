@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use super::Notes;
 use crate::{
     bus::MmioDevice,
+    clock::GuestClock,
     snapshot::{Snapshot, SnapshotError, decode, encode},
 };
 
@@ -121,12 +122,18 @@ impl Serial {
         self.state.lock().unwrap().receive.len()
     }
 
-    /// Receives what the peer sends of its own accord by guest time `now`
-    /// ([`Peer::due`]), as if it had just come over the line; returns when
-    /// the peer next sends. What the peer cannot do becomes a note.
-    pub fn deliver(&self, now: Duration) -> Option<Duration> {
+    /// Receives what the peer sends of its own accord by now, guest time on
+    /// `clock` ([`Peer::due`]), as if it had just come over the line;
+    /// returns when the peer next sends. What the peer cannot do becomes a
+    /// note. Nothing is received while guest time stands still: that is
+    /// looked at under the lock [`Snapshot::quiesce`] takes, so nothing is
+    /// once it has returned.
+    pub fn deliver(&self, clock: &GuestClock) -> Option<Duration> {
         let mut s = self.state.lock().unwrap();
-        let (bytes, next) = match self.peer.lock().unwrap().due(now) {
+        if clock.is_paused() {
+            return None;
+        }
+        let (bytes, next) = match self.peer.lock().unwrap().due(clock.now()) {
             Ok(due) => due,
             Err(what) => {
                 self.notes.add(what);
@@ -211,6 +218,13 @@ impl MmioDevice for Serial {
 /// lines. The interrupt output follows from them at the next access and
 /// is not driven on restore.
 impl Snapshot for Serial {
+    /// Waits for a delivery under way when guest time stopped; none begins
+    /// until it runs on ([`Serial::deliver`]).
+    fn quiesce(&self) -> Result<(), SnapshotError> {
+        drop(self.state.lock().unwrap());
+        Ok(())
+    }
+
     fn save(&self) -> Result<Vec<u8>, SnapshotError> {
         let state = self.state.lock().unwrap();
         let peer = self.peer.lock().unwrap().save()?;

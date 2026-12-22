@@ -671,10 +671,15 @@ impl ColorFormat {
         self.layout().bytes
     }
 
+    /// Bit position and width of R, G, B and A in a texel's little-endian
+    /// word (width 0: absent).
+    pub fn fields(self) -> [(u8, u8); 4] {
+        self.layout().fields
+    }
+
     /// Whether the format is an sRGB (`*L8*`) format. [`ColorFormat::read`]
     /// and [`ColorFormat::write`] move raw UNORM values for these; the 3D
-    /// engine applies the transfer function itself where its sRGB-write
-    /// state asks for it.
+    /// engine's draws and clears apply the transfer function themselves.
     pub fn is_srgb(self) -> bool {
         self.layout().srgb
     }
@@ -683,6 +688,13 @@ impl ColorFormat {
     /// converted, see the type's documentation.
     pub fn is_integer(self) -> bool {
         matches!(self.layout().numeric, Numeric::Uint | Numeric::Sint)
+    }
+
+    /// Whether the format has an `X` field where alpha would be: alpha
+    /// reads as 1, and what the field holds is unspecified (this module
+    /// writes alpha there).
+    pub fn alpha_unused(self) -> bool {
+        self.layout().filler.0 == Filler::Alpha
     }
 
     /// Reads one pixel. Components the format lacks read as 0 (RGB) and
@@ -891,6 +903,19 @@ impl DepthFormat {
             DepthFormat::X8Z24 | DepthFormat::S8Z24 => {
                 let word = (Self::word(texel) & 0xff00_0000) | f32_to_unorm(depth, 24);
                 texel[..4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+
+    /// `depth` at the precision the format stores: what [`Self::read_depth`]
+    /// gives once [`Self::write_depth`] wrote it.
+    #[inline]
+    pub fn round_depth(self, depth: f32) -> f32 {
+        match self {
+            DepthFormat::Z32Float | DepthFormat::Z32FloatX24S8 => depth,
+            DepthFormat::Z16Unorm => unorm_to_f32(f32_to_unorm(depth, 16), 16),
+            DepthFormat::Z24S8 | DepthFormat::X8Z24 | DepthFormat::S8Z24 => {
+                unorm_to_f32(f32_to_unorm(depth, 24), 24)
             }
         }
     }

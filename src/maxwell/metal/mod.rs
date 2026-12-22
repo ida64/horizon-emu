@@ -49,7 +49,11 @@
 //!   uploads, texture sampling of a render target that is not sampled on
 //!   the GPU (below), and constant and vertex data;
 //! - before a draw or clear Metal cannot express runs in the software
-//!   renderer, and before a machine snapshot ([`Renderer::settle`]).
+//!   renderer ([`Renderer::settle`]), and before a machine snapshot
+//!   ([`Renderer::settle_for_snapshot`]);
+//! - before the host itself reads memory a program may have stored to, a
+//!   pushbuffer segment or a semaphore it acquires
+//!   ([`super::Engines::before_host_read`]).
 //!
 //! Until its release is made, nothing outside the channel can tell
 //! whether a write-back happened: the guest CPU, other channels and the
@@ -116,16 +120,50 @@
 //! channel's thread, that nothing outside the GPU ever looked at but
 //! the display's 8 MB\]
 //!
-//! What the guest may do with the memory is give it another use (NVN
-//! sub-allocates memory pools; no unmap or remap tells). So a target held
-//! on demand is written back only while guest memory still holds what the
-//! mirror does, bit for bit: nothing wrote there since the two were last
-//! equal. Otherwise (other contents, or the memory is no longer mapped)
-//! the memory has a new owner whose data stands, and what was rendered is
-//! forgotten: the resident is left stale and loaded from memory when next
-//! drawn to. The comparison is skipped while the resident was made equal
-//! to memory in the current epoch of [`Writes`]: until the channel
-//! signals, the guest may not touch memory its submitted work uses.
+//! What the guest may do with the memory, once the channel has signaled,
+//! is give it another use (NVN sub-allocates memory pools; no unmap or
+//! remap tells). So a target held on demand is written back only while its
+//! memory is still its own ([`Resident::owns`]): mapped where it was, with
+//! nothing written there since memory was last known to hold what the
+//! mirror does. The DRAM write watch tells ([`GpuMemory::watch`]), by the
+//! page; where a page was written, the bytes do, which are still the
+//! mirror's if that was beside the target. Otherwise the memory has a new
+//! owner whose data stands, and what was rendered is forgotten: the
+//! resident is left stale and loaded from memory when next used.
+//!
+//! A target replaced whole (a clear or blit of all of it) is not worth
+//! reading memory for, so its mirror never was what memory held and tells
+//! nothing. Such a target takes a mark of the watch for the pages that are
+//! all its own, and the bytes of those it may share with other memory
+//! ([`Resident::claim`]).
+//!
+//! # What reaches guest memory, and when
+//!
+//! On every path:
+//!
+//! - A write-back queued at a signal ([`Pending`]) is finished before an
+//!   engine of the channel accesses its memory, and every one queued
+//!   before a later write-back waits for the GPU
+//!   ([`Renderer::write_back`]).
+//! - What a queued write-back has yet to take stays as it is until it is
+//!   finished, however long ago the GPU did the work and whoever waited
+//!   for it: a chunk of the arena is not filled again while anything is
+//!   staged in it ([`Staging`]), and the slots of the feedback buffer
+//!   start over only with nothing queued ([`resolve_feedback`]).
+//! - Every target newer than memory has what tells whether its memory is
+//!   still its own: from when memory was last compared, loaded or written,
+//!   or the target replaced whole. Rendering keeps it ([`State::rendered`]),
+//!   and it is taken anew where an older queued write-back lands in the
+//!   target's memory ([`State::claim_again`]).
+//! - It is asked at every write-back of a target held on demand. That the
+//!   epoch of [`Writes`] is still the one memory was last compared in does
+//!   not vouch for the memory: a signal starts none, and lets the guest
+//!   reuse or unmap what the work before it used.
+//! - What is written for someone outside the channel or for a snapshot
+//!   ([`Renderer::reveal`], [`Renderer::settle_for_snapshot`]) is
+//!   forgotten where nothing is mapped: the channel may have ended, and its address space
+//!   been taken apart. For the channel's own signals and accesses that is
+//!   a refusal.
 //!
 //! # Sampling render targets
 //!
@@ -394,7 +432,7 @@ struct Resident {
     log2: [u32; 2],
     texture: Retained<MetalTexture>,
     /// The whole surface as guest memory held it when it and `texture`
-    /// were last equal.
+    /// were last equal (but see `ends`).
     mirror: Window,
     /// Pixels rendered since the last write-back.
     dirty: Option<Rect>,
@@ -402,7 +440,13 @@ struct Resident {
     /// memory ([`Pending`]), how many: the texture is current, the mirror
     /// and memory are not yet.
     pending: u32,
-    /// When `mirror` was last known to equal guest memory.
+    /// Set while the mirror is not what memory held at the stamp. After
+    /// [`Resident::claim`]: the target was made newer than all of its
+    /// memory, of which these bytes alone were read, at its two ends.
+    /// After [`Resident::forget`]: they are empty, there is no stamp, and
+    /// the texture is to be loaded anew.
+    ends: Option<[Vec<u8>; 2]>,
+    /// When memory was last known to be as the mirror (or `ends`) has it.
     stamp: Option<Stamp>,
     /// [`State::clock`] when a draw or clear last used it.
     used: u64,
@@ -550,7 +594,7 @@ struct State {
     /// texture and a sampler, never read into a result that reaches
     /// guest memory.
     placeholders: HashMap<TextureKind, (Retained<MetalTexture>, Retained<Sampler>)>,
-    /// Buffer space for the frame's draw data.
+    /// Buffer space for the frame's draw data and the write-backs staged.
     arena: Arena,
     /// The memory programs address through their constants
     /// ([`Renderer::global_tables`]), made when first needed.
@@ -672,8 +716,15 @@ pub struct NativeDraw<'a> {
     /// The triangles' vertices as Metal's indices, the provoking vertex
     /// first.
     pub indices: NativeIndices<'a>,
-    /// The viewport words of `msl::NativeVertex::new` (without the layer).
+    /// The viewport words of `msl::NativeVertex::new` (without the layer
+    /// and what [`NativeDraw::viewport`] says).
     pub view: [f32; 9],
+    /// The window rectangle (left, top, right, bottom) of the guest's
+    /// viewport, when the draw is clipped to it: of triangles the scissor
+    /// cuts the samples outside (`raster::rectangle_pixels`; the draw's
+    /// `bounds` have it), a point centered outside the vertex function
+    /// drops.
+    pub viewport: Option<[f32; 4]>,
     /// The instance ID of the first instance, the instance per-instance
     /// streams step by for it, and how many instances are drawn (each
     /// the one after the last).
@@ -968,6 +1019,22 @@ impl Renderer {
         self.state.lock().unwrap().composites.len()
     }
 
+    /// Waits for the GPU as a draw does whose frame's data has piled up
+    /// ([`ARENA_LIMIT`]).
+    #[cfg(test)]
+    pub(crate) fn wait_as_a_draw(&self) {
+        self.state.lock().unwrap().wait();
+    }
+
+    /// Waits until the GPU has done what was committed, which changes
+    /// nothing of the renderer: as time passing does.
+    #[cfg(test)]
+    pub(crate) fn gpu_idle(&self) {
+        if let Some(command) = &self.state.lock().unwrap().submitted {
+            command.waitUntilCompleted();
+        }
+    }
+
     /// The channel is about to signal: writes every dirty target the
     /// guest may read from then on back to guest memory (through
     /// `memory`, which notes the writes in `writes`), after waiting for
@@ -1079,20 +1146,21 @@ impl Renderer {
                 for key in keys {
                     let region = globals.regions.get_mut(&key).expect("listed");
                     let size = key.1 as usize;
-                    let (staging, offset) = arena.alloc(&vec![0; size])?;
+                    let space = arena.reserve(size)?;
+                    let staging = arena.stage(space, size);
                     // SAFETY: both ranges are inside their buffers.
                     unsafe {
                         blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                             &globals.buffer,
                             region.offset,
-                            &staging,
-                            offset,
+                            &staging.buffer,
+                            staging.offset,
                             size,
                         );
                     }
                     region.dirty = false;
                     region.pending += 1;
-                    regions.push((key, staging, offset));
+                    regions.push((key, staging));
                 }
                 blit.endEncoding();
             }
@@ -1130,66 +1198,50 @@ impl Renderer {
         }
     }
 
+    /// Runs `step` with its accesses passing [`Coherent`] unchecked: it
+    /// sees memory as it is, not as write-backs still to come make it.
+    fn unchecked<T>(&self, step: impl FnOnce() -> T) -> T {
+        use std::sync::atomic::Ordering;
+        self.writing_back.store(true, Ordering::Relaxed);
+        let result = step();
+        self.writing_back.store(false, Ordering::Relaxed);
+        result
+    }
+
     /// Writes residents `indices` (those dirty) back as a signal does
     /// ([`Renderer::release`]), with no release: the write-back is
     /// finished once the GPU has done the work so far, and the residents
     /// may be dropped meanwhile. One held on demand is written only where
-    /// memory still holds its mirror, as `write_back` does. `false` if
+    /// its memory was given no other use, as `write_back` does. `false` if
     /// a resident cannot be packed on the GPU (nothing was changed then).
     fn write_back_later(
         &self,
         memory: &dyn GpuMemory,
-        writes: &Writes,
         indices: &[usize],
     ) -> Result<bool, Unmodeled> {
         use std::sync::atomic::Ordering;
-        // On-demand targets: has the guest reused the memory? (Compared
-        // without the state held: a read may write back.)
-        let mut wanted = Vec::with_capacity(indices.len());
-        for &index in indices {
-            let check = {
-                let state = self.state.lock().unwrap();
-                let resident = &state.residents[index];
+        let mut state = self.state.lock().unwrap();
+        // On-demand targets: was their memory given another use? (Memory
+        // as it is, not as the resident's own write-back would make it:
+        // [`Coherent`] would write it back first.)
+        let wanted: Vec<usize> = self.unchecked(|| {
+            let mut wanted = Vec::with_capacity(indices.len());
+            for &index in indices {
+                let resident = &mut state.residents[index];
                 if resident.dirty.is_none() {
                     continue;
                 }
-                resident
-                    .on_demand()
-                    .then_some((resident.surface, resident.stamp, resident.extent()))
-            };
-            // Unchanged in this epoch, or unwritten since its watch mark.
-            let check = check.filter(|&(_, stamp, (start, end))| {
-                self.writing_back.store(true, Ordering::Relaxed);
-                let kept = stamp.and_then(|stamp| writes.kept(memory, stamp, start, end));
-                self.writing_back.store(false, Ordering::Relaxed);
-                kept.is_none()
-            });
-            if let Some((surface, ..)) = check {
-                let mirror = std::mem::replace(
-                    &mut self.state.lock().unwrap().residents[index].mirror,
-                    Window::empty(surface),
-                );
-                // Memory as it is, not as this resident's own write-back
-                // would make it ([`Coherent`] would write it back first).
-                self.writing_back.store(true, Ordering::Relaxed);
-                let same = matches!(mirror.matches(memory), Ok(true));
-                self.writing_back.store(false, Ordering::Relaxed);
-                let mut state = self.state.lock().unwrap();
-                state.residents[index].mirror = mirror;
-                if !same {
-                    // Forgotten: the memory has a new owner.
-                    let resident = &mut state.residents[index];
-                    resident.dirty = None;
-                    resident.stamp = None;
-                    continue;
+                if resident.on_demand() && !resident.owns(memory) {
+                    resident.forget();
+                } else {
+                    wanted.push(index);
                 }
             }
-            wanted.push(index);
-        }
+            wanted
+        });
         if wanted.is_empty() {
             return Ok(true);
         }
-        let mut state = self.state.lock().unwrap();
         let mut packs = Vec::with_capacity(wanted.len());
         for &index in &wanted {
             match state.pack(index)? {
@@ -1318,7 +1370,9 @@ impl Renderer {
     /// Someone outside the channel is about to look at guest-physical
     /// `start..end` (the read guard's hook, [`crate::memory`]): the
     /// targets whose guarded memory it touches are written back, as for
-    /// an engine's access, and let their guards go.
+    /// an engine's access, and let their guards go. What belongs where
+    /// nothing is mapped any more is forgotten: the channel may have ended
+    /// long ago.
     pub fn reveal(
         &self,
         memory: &dyn GpuMemory,
@@ -1336,7 +1390,7 @@ impl Renderer {
                 .collect()
         };
         for &(from, to) in &extents {
-            self.write_back(memory, writes, Scope::Range(from, to))?;
+            self.write_back(&Forgetting(memory), writes, Scope::Range(from, to))?;
         }
         let mut state = self.state.lock().unwrap();
         for resident in &mut state.residents {
@@ -1349,19 +1403,31 @@ impl Renderer {
 
     /// Writes every dirty target back to guest memory, those held on
     /// demand too: afterwards guest memory holds all of the channel's
-    /// work (before a machine snapshot, and before the software renderer
-    /// reads memory from several threads).
+    /// work (before the software renderer reads memory from several
+    /// threads).
     pub fn settle(&self, memory: &dyn GpuMemory, writes: &Writes) -> Result<(), Unmodeled> {
         self.write_back(memory, writes, Scope::All)
+    }
+
+    /// [`Renderer::settle`] before a machine snapshot, of a channel that
+    /// may have ended: what belongs where nothing is mapped is forgotten.
+    pub fn settle_for_snapshot(
+        &self,
+        memory: &dyn GpuMemory,
+        writes: &Writes,
+    ) -> Result<(), Unmodeled> {
+        // The guards on what is compared are this renderer's: their hook
+        // would only come back here.
+        let _exempt = crate::memory::exempt();
+        self.write_back(&Forgetting(memory), writes, Scope::All)
     }
 
     /// Waits for the GPU and writes the dirty targets of `scope` back.
     /// The others stay dirty: their textures are final for the work so
     /// far, and later work continues in a new command buffer. A target
-    /// held on demand is written only where guest memory still holds what
-    /// it held when the two were last equal; otherwise the memory was
-    /// reused and what was rendered is forgotten (see the module
-    /// documentation).
+    /// held on demand is written only where its memory was given no other
+    /// use ([`Resident::owns`]); otherwise what was rendered is forgotten
+    /// (see the module documentation).
     fn write_back(
         &self,
         memory: &dyn GpuMemory,
@@ -1432,36 +1498,43 @@ impl Renderer {
                 return Ok(());
             }
         }
+        // The GPU is waited for below, and the feedback buffer starts over
+        // then: every write-back queued, older than this one, is finished
+        // first, whose reports count slots of it.
+        if !state.pending.is_empty() {
+            drop(state);
+            self.complete(memory, writes, true)?;
+            return self.write_back(memory, writes, scope);
+        }
         // Reads and writes of this function pass `Coherent` unchecked.
         self.writing_back.store(true, Ordering::Relaxed);
-        // Residents whose mirror is known to equal memory still (nothing
-        // of the channel wrote there since they were compared, in this
-        // epoch, or nothing at all since their watch mark): they do after
-        // their own write-back too (residents do not overlap).
-        let mut current: Vec<bool> = state
-            .residents
-            .iter()
-            .map(|r| {
-                let (start, end) = r.extent();
-                r.stamp
-                    .is_some_and(|s| writes.kept(memory, s, start, end).is_some())
-            })
-            .collect();
-        // On-demand targets: has the guest reused the memory?
-        for (index, resident) in state.residents.iter_mut().enumerate() {
-            if !(wanted[index] && resident.on_demand()) || current[index] {
-                continue;
-            }
-            if matches!(resident.mirror.matches(memory), Ok(true)) {
-                current[index] = true;
-            } else {
-                // Forgotten: the texture is stale, and loaded from memory
-                // when next drawn to.
-                wanted[index] = false;
-                resident.dirty = None;
-                resident.stamp = None;
+        // On-demand targets: was their memory given another use?
+        for (wanted, resident) in wanted.iter_mut().zip(&mut state.residents) {
+            if *wanted && resident.on_demand() && !resident.owns(memory) {
+                *wanted = false;
+                resident.forget();
             }
         }
+        // Whether memory holds a resident's mirror once it is written
+        // back: one that owns its memory by the mirror, or whose mirror is
+        // known to equal memory still (nothing of the channel wrote there
+        // since they were compared, in this epoch, or nothing at all since
+        // their watch mark), and one written whole (residents do not
+        // overlap).
+        let mirrored: Vec<bool> = state
+            .residents
+            .iter()
+            .zip(&wanted)
+            .map(|(r, &wanted)| {
+                let (start, end) = r.extent();
+                let held = || {
+                    r.on_demand()
+                        || r.stamp
+                            .is_some_and(|s| writes.kept(memory, s, start, end).is_some())
+                };
+                wanted && (r.dirty_whole() || r.ends.is_none() && held())
+            })
+            .collect();
         // The wanted residents packed into their guest bytes on the GPU,
         // after the work rendering them (see `State::pack`); `None` where
         // the CPU converts instead.
@@ -1499,6 +1572,8 @@ impl Renderer {
                 }
             }
         }
+        let regions: Vec<(u64, u64)> = wanted_globals.iter().map(|&key| global_extent(key)).collect();
+        let owners = state.owners(memory, &regions);
         if let Some(globals) = &mut state.globals {
             if std::mem::take(&mut globals.bound) {
                 let word = globals.buffer.contents().cast::<u32>();
@@ -1558,12 +1633,21 @@ impl Renderer {
                 };
             }
         }
+        state.claim_again(memory, writes, &owners);
         self.writing_back.store(false, Ordering::Relaxed);
         self.any_dirty.store(state.anything_dirty(), Ordering::Relaxed);
         let stamp = writes.stamp();
-        for ((resident, current), wanted) in state.residents.iter_mut().zip(current).zip(wanted) {
-            if wanted {
-                resident.stamp = current.then_some(stamp);
+        for ((resident, mirrored), wanted) in state.residents.iter_mut().zip(mirrored).zip(wanted) {
+            if !wanted {
+                continue;
+            }
+            resident.stamp = None;
+            if mirrored {
+                // Watched from here on, as in `finish`.
+                let (start, end) = resident.extent();
+                let mark = memory.watch(start, (end - start) as usize);
+                resident.ends = None;
+                resident.stamp = Some(stamp.watched(mark));
             }
         }
         state.trim();
@@ -1582,7 +1666,7 @@ impl Renderer {
 
     /// Writes back the dirty targets that overlap `length` bytes at
     /// `address`, if any.
-    fn before_access(
+    pub(super) fn before_access(
         &self,
         memory: &dyn GpuMemory,
         writes: &Writes,
@@ -1641,8 +1725,9 @@ impl Renderer {
     }
 
     /// A color clear on Metal: `components` (bit i: component i) of
-    /// `rect` of the target set to `color`, encoded as the format stores
-    /// it (no sRGB conversion, as `CLEAR_SURFACE` writes the value raw).
+    /// `rect` of the target set to the linear `color`, encoded as the
+    /// format stores it, by Metal as for a draw: for an sRGB format through
+    /// the sRGB view.
     #[allow(clippy::too_many_arguments)]
     pub fn clear(
         &self,
@@ -1651,11 +1736,23 @@ impl Renderer {
         (surface, format): (Surface, ColorFormat),
         samples: Samples,
         rect: Rect,
-        color: [f32; 4],
-        components: u8,
+        mut color: [f32; 4],
+        mut components: u8,
     ) -> Result<bool, Unmodeled> {
         let Some(pixel_format) = format::pixel_format(format) else {
             return self.fall_back(format!("clear of color format {format:?}"));
+        };
+        // Alpha reads as 1 there, which is written back when it is not
+        // cleared: so clearing the colors replaces the whole target.
+        if format.alpha_unused() && components & 8 == 0 {
+            color[3] = 1.0;
+            components |= 8;
+        }
+        let srgb = format.is_srgb();
+        let pixel_format = if srgb {
+            format::srgb(pixel_format)
+        } else {
+            pixel_format
         };
         let size = samples.pixels(&surface);
         let rect = rect.intersect(&size);
@@ -1694,9 +1791,12 @@ impl Renderer {
                 p
             }
         };
-        let encoder = state.encoder(&residents, &[false])?;
+        let encoder = state.encoder(&residents, &[srgb])?;
         // Clears count no samples (see `Feedback::visibility`).
-        encoder.setVisibilityResultMode_offset(objc2_metal::MTLVisibilityResultMode::Disabled, 0);
+        encoder.setVisibilityResultMode_offset(
+            objc2_metal::MTLVisibilityResultMode::Disabled,
+            NOT_COUNTED,
+        );
         encoder.setRenderPipelineState(&pipeline);
         encoder.setViewport(MTLViewport {
             originX: 0.0,
@@ -1821,7 +1921,10 @@ impl Renderer {
             }
         };
         let encoder = state.encoder(&residents, &[false])?;
-        encoder.setVisibilityResultMode_offset(objc2_metal::MTLVisibilityResultMode::Disabled, 0);
+        encoder.setVisibilityResultMode_offset(
+            objc2_metal::MTLVisibilityResultMode::Disabled,
+            NOT_COUNTED,
+        );
         encoder.setRenderPipelineState(&pipeline);
         encoder.setViewport(MTLViewport {
             originX: 0.0,
@@ -2161,7 +2264,7 @@ impl Renderer {
                 // beyond it reaches memory once the GPU is done, with no
                 // wait now; otherwise the target is loaded from memory
                 // holding it.
-                let later = !covered && overwrite && self.write_back_later(memory, writes, &indices)?;
+                let later = !covered && overwrite && self.write_back_later(memory, &indices)?;
                 if !covered && !later {
                     self.write_back(memory, writes, Scope::Range(target.0, target.1))?;
                 }
@@ -2189,7 +2292,10 @@ impl Renderer {
                     .residents
                     .iter()
                     .position(|r| !other(r, surface, format))
-                    .map(|i| (i, state.residents[i].current(writes), state.residents[i].stamp))
+                    .map(|i| {
+                        let r = &state.residents[i];
+                        (i, r.current(writes), r.stamp.filter(|_| r.ends.is_none()))
+                    })
             };
             // One the channel's epoch no longer vouches for may still be
             // unwritten since its watch mark: current then, with a stamp
@@ -2220,39 +2326,43 @@ impl Renderer {
                 x1: surface.width,
                 y1: surface.height,
             };
-            // A target replaced whole, watched for the guest's reuse of its
-            // memory from here on.
-            let watched = overwrite
-                .then(|| {
-                    let (start, end) = extent(&surface);
-                    memory.watch(start, (end - start) as usize)
-                })
-                .flatten();
             match found {
-                Some((index, true)) => indices.push(index),
                 // A target the caller replaces whole needs no look at
-                // memory: what it held does not matter. (One held on demand
-                // tells a reuse of the memory later by the watch, or else
-                // keeps a mirror equal to memory.)
-                Some((index, false))
-                    if overwrite
-                        && (watched.is_some()
-                            || !self.state.lock().unwrap().residents[index].on_demand()) =>
-                {
-                    self.state.lock().unwrap().residents[index].stamp =
-                        Some(writes.stamp().watched(watched));
+                // memory: what it held does not matter. What tells another
+                // use of the memory later is taken from here on, unless it
+                // was in this epoch.
+                Some((index, current)) if overwrite => {
+                    let mut state = self.state.lock().unwrap();
+                    let resident = &mut state.residents[index];
+                    let (start, end) = resident.extent();
+                    let known = resident
+                        .stamp
+                        .is_some_and(|stamp| writes.unchanged(stamp, start, end));
+                    if !(current && known) {
+                        self.unchecked(|| resident.claim(memory, writes))?;
+                    }
                     indices.push(index);
                 }
+                Some((index, true)) => indices.push(index),
                 Some((index, false)) => {
                     // Compare with guest memory, without holding the
-                    // state (reads may flush); reload if it changed.
-                    let mirror = std::mem::replace(
-                        &mut self.state.lock().unwrap().residents[index].mirror,
-                        Window::empty(surface),
-                    );
+                    // state (reads may flush); reload if it changed, or if
+                    // the mirror is not what the texture holds.
+                    let (mirror, mirrored) = {
+                        let mut state = self.state.lock().unwrap();
+                        let resident = &mut state.residents[index];
+                        let mirror =
+                            std::mem::replace(&mut resident.mirror, Window::empty(surface));
+                        (mirror, resident.ends.is_none())
+                    };
                     let (start, end) = extent(&surface);
                     let mark = memory.watch(start, (end - start) as usize);
-                    let reloaded = match mirror.matches(memory) {
+                    let same = if mirrored {
+                        mirror.matches(memory)
+                    } else {
+                        Ok(false)
+                    };
+                    let reloaded = match same {
                         Ok(true) => None,
                         Ok(false) => Some(Window::load(memory, surface, texels)),
                         Err(refusal) => Some(Err(refusal)),
@@ -2284,6 +2394,7 @@ impl Renderer {
                             resident.texture = texture;
                             resident.version = version;
                             resident.mirror = window;
+                            resident.ends = None;
                         }
                         Some(Err(refusal)) => return Err(refusal),
                     }
@@ -2292,41 +2403,40 @@ impl Renderer {
                 }
                 None => {
                     let pixel_format = format.pixel_format().expect("checked by the caller");
-                    let on_demand = matches!(format, Content::Depth(_)) || log2 != [0, 0];
                     let texture =
                         new_target(Self::gpu(), pixel_format, full.x1, full.y1, layout.count())?;
-                    // A target the caller replaces whole is neither read
-                    // nor uploaded: its mirror holds zeros, which a
-                    // write-back stores where its GOBs (pitch rows) reach
-                    // past the surface \[assumption: those bytes are the
-                    // surface's padding, which nothing reads\]. (One held
-                    // on demand needs the watch, as above, or a mirror
-                    // equal to memory.)
-                    let (window, stamp) = if overwrite && (!on_demand || watched.is_some()) {
-                        let stamp = on_demand.then(|| writes.stamp().watched(watched));
-                        (Window::blank(surface, texels), stamp)
-                    } else {
-                        let (start, end) = extent(&surface);
-                        let mark = memory.watch(start, (end - start) as usize);
-                        let mut window = Window::load(memory, surface, texels)?;
-                        let stamp = writes.stamp().watched(mark);
-                        upload_surface(&texture, &mut window, full, log2);
-                        (window, Some(stamp))
-                    };
-                    let mut state = self.state.lock().unwrap();
-                    state.residents.push(Resident {
+                    let mut resident = Resident {
                         surface,
                         format,
                         log2,
                         texture,
-                        mirror: window,
+                        mirror: Window::empty(surface),
+                        ends: None,
                         dirty: None,
                         pending: 0,
-                        stamp,
+                        stamp: None,
                         used: 0,
                         version: 0,
                         guard: None,
-                    });
+                    };
+                    if overwrite {
+                        // A target the caller replaces whole is neither
+                        // read nor uploaded: its mirror holds zeros, which
+                        // a write-back stores where its GOBs (pitch rows)
+                        // reach past the surface \[assumption: those bytes
+                        // are the surface's padding, which nothing
+                        // reads\].
+                        resident.mirror = Window::blank(surface, texels);
+                        self.unchecked(|| resident.claim(memory, writes))?;
+                    } else {
+                        let (start, end) = extent(&surface);
+                        let mark = memory.watch(start, (end - start) as usize);
+                        resident.mirror = Window::load(memory, surface, texels)?;
+                        resident.stamp = Some(writes.stamp().watched(mark));
+                        upload_surface(&resident.texture, &mut resident.mirror, full, log2);
+                    }
+                    let mut state = self.state.lock().unwrap();
+                    state.residents.push(resident);
                     indices.push(state.residents.len() - 1);
                 }
             }
@@ -2659,7 +2769,8 @@ impl State {
         if let Some(command) = self.submitted.take() {
             command.waitUntilCompleted();
         }
-        // Nothing recorded or running uses the arena's space any more.
+        // Nothing recorded or running uses the arena's space any more;
+        // write-backs queued may still have bytes there to take.
         self.arena.reset();
     }
 
@@ -2744,11 +2855,12 @@ impl State {
         // Staged as the mirror holds the bands, unless the kernel writes
         // every byte of them (no padding beside or below the texels).
         let written = (texels.x1 - texels.x0) as usize * (texels.y1 - texels.y0) as usize * bpp as usize;
-        let (buffer, offset) = if written == end - start {
+        let space = if written == end - start {
             self.arena.reserve(end - start)?
         } else {
             self.arena.alloc(&resident.mirror.data()[start..end])?
         };
+        let staging = self.arena.stage(space, end - start);
         let pipeline = self.pack_pipeline(layered)?;
         let command = self.command()?;
         let encoder = command
@@ -2759,7 +2871,7 @@ impl State {
         // the words; the grid covers the dirty texels.
         unsafe {
             encoder.setTexture_atIndex(Some(&view), 0);
-            encoder.setBuffer_offset_atIndex(Some(&buffer), offset, 0);
+            encoder.setBuffer_offset_atIndex(Some(&staging.buffer), staging.offset, 0);
             let bytes =
                 NonNull::new((&words as *const PackWords).cast_mut().cast()).expect("non-null");
             encoder.setBytes_length_atIndex(bytes, std::mem::size_of::<PackWords>(), 1);
@@ -2779,8 +2891,7 @@ impl State {
         );
         encoder.endEncoding();
         Ok(Some(Packed {
-            buffer,
-            offset,
+            staging,
             bands: start..end,
             texels,
         }))
@@ -2865,6 +2976,36 @@ impl State {
                 }
             } else if resident.pending == 0 {
                 resident.guard = None;
+            }
+        }
+    }
+
+    /// The residents newer than memory at `extents` whose memory is still
+    /// theirs ([`Resident::owns`]), for [`State::claim_again`] once the
+    /// channel's own older work has written there.
+    fn owners(&self, memory: &dyn GpuMemory, extents: &[(u64, u64)]) -> Vec<usize> {
+        (0..self.residents.len())
+            .filter(|&index| {
+                let r = &self.residents[index];
+                r.dirty.is_some()
+                    && extents.iter().any(|&extent| overlap(extent, r.extent()))
+                    && r.owns(memory)
+            })
+            .collect()
+    }
+
+    /// Residents `owners` still own their memory after what was written
+    /// there since [`State::owners`] found them \[assumption: no other
+    /// agent writes there meanwhile, as in `finish`\].
+    fn claim_again(&mut self, memory: &dyn GpuMemory, writes: &Writes, owners: &[usize]) {
+        for &index in owners {
+            let resident = &mut self.residents[index];
+            if resident.dirty.is_some()
+                && !resident.owns(memory)
+                && resident.claim(memory, writes).is_err()
+            {
+                // Unmapped since.
+                resident.forget();
             }
         }
     }
@@ -2968,7 +3109,10 @@ impl State {
                 let (start, end) = resident.extent();
                 writes.record(start, end - start);
                 resident.dirty = Some(rect);
-                resident.stamp = Some(writes.stamp());
+                // The note above is no write: what tells another use of
+                // the memory is still what it was.
+                let mark = resident.stamp.and_then(|stamp| stamp.mark());
+                resident.stamp = Some(writes.stamp().watched(mark));
             }
         }
         self.versions += 1;
@@ -3126,7 +3270,7 @@ impl State {
                 span: 0,
                 base: 0,
                 pending: Vec::new(),
-                visibility: buffer(Renderer::gpu(), &[0; 8 * VISIBILITY_DRAWS])?,
+                visibility: buffer(Renderer::gpu(), &[0; NOT_COUNTED + 8])?,
                 counted: Vec::new(),
             });
         }
@@ -3276,9 +3420,97 @@ impl Resident {
         let (start, end) = self.extent();
         self.dirty.is_some()
             || self.pending != 0
-            || self
-                .stamp
-                .is_some_and(|stamp| writes.unchanged(stamp, start, end))
+            || self.ends.is_none()
+                && self
+                    .stamp
+                    .is_some_and(|stamp| writes.unchanged(stamp, start, end))
+    }
+
+    /// Whether every pixel is newer than memory.
+    fn dirty_whole(&self) -> bool {
+        let layout = Samples {
+            log2: self.log2,
+            ..Samples::SINGLE
+        };
+        self.dirty == Some(layout.pixels(&self.surface))
+    }
+
+    /// Takes from memory as it is now what tells later whether it was
+    /// given another use ([`Resident::owns`]), for a target the caller
+    /// makes newer than all of it. That is a mark of the write watch for
+    /// the pages that are all the surface's ([`whole_pages`]), and the bytes
+    /// at its ends, whose pages it may share with other memory; the mirror
+    /// is loaded only where there is no such page or no watch.
+    fn claim(&mut self, memory: &dyn GpuMemory, writes: &Writes) -> Result<(), Unmodeled> {
+        let (start, end) = self.extent();
+        let (first, last) = whole_pages((start, end));
+        let watched = (first < last)
+            .then(|| memory.watch(first, (last - first) as usize))
+            .flatten()
+            .and_then(|mark| {
+                let held = |from: u64, to: u64| {
+                    let mut bytes = vec![0; (to - from) as usize];
+                    memory.probe(from, &mut bytes).map(|()| bytes)
+                };
+                Some((mark, [held(start, first)?, held(last, end)?]))
+            });
+        let mark = match watched {
+            Some((mark, ends)) => {
+                self.ends = Some(ends);
+                Some(mark)
+            }
+            None => {
+                let mark = memory.watch(start, (end - start) as usize);
+                let texels = Rect {
+                    x0: 0,
+                    y0: 0,
+                    x1: self.surface.width,
+                    y1: self.surface.height,
+                };
+                self.mirror = Window::load(memory, self.surface, texels)?;
+                self.ends = None;
+                mark
+            }
+        };
+        self.stamp = Some(writes.stamp().watched(mark));
+        Ok(())
+    }
+
+    /// Whether the memory of a target newer than it is still the target's
+    /// (see "Targets held on demand"): mapped where it was, with nothing
+    /// written there since the stamp. The write watch tells by the page;
+    /// a page written may have been so beside the target, which the bytes
+    /// tell. Looks at memory as it is.
+    fn owns(&self, memory: &dyn GpuMemory) -> bool {
+        let mark = self.stamp.and_then(|stamp| stamp.mark());
+        let (start, end) = self.extent();
+        if let Some([head, tail]) = &self.ends {
+            let (first, last) = whole_pages((start, end));
+            return mark
+                .is_some_and(|mark| memory.unwritten_since(first, (last - first) as usize, mark))
+                && memory.equals(start, head) == Some(true)
+                && memory.equals(last, tail) == Some(true);
+        }
+        let length = (end - start) as usize;
+        let unmoved = match mark {
+            Some(mark) if memory.unwritten_since(start, length, mark) => return true,
+            Some(mark) => memory
+                .watch(start, length)
+                .is_some_and(|now| now.placement == mark.placement),
+            // Memory that is not watched.
+            None => true,
+        };
+        unmoved && matches!(self.mirror.matches(memory), Ok(true))
+    }
+
+    /// The memory was given another use, whose data stands: what was
+    /// rendered is given up, and the texture loaded from memory when next
+    /// used.
+    fn forget(&mut self) {
+        self.dirty = None;
+        self.ends = Some(Default::default());
+        self.stamp = None;
+        self.guard = None;
     }
 
     /// Stores the texels [`State::pack`] packed, the GPU being done: its
@@ -3373,7 +3605,7 @@ fn deinterleave(texels: Vec<u8>, rect: Rect, layout: Samples, bpp: usize) -> Vec
 }
 
 /// Draws a clear's triangle (see [`CLEAR_SOURCE`]) into every layer of
-/// targets with `samples`.
+/// targets with `samples`, whatever the draw before it in the pass culled.
 ///
 /// # Safety
 ///
@@ -3384,6 +3616,7 @@ unsafe fn draw_clear(
     encoder: &Encoder,
     samples: Samples,
 ) -> Result<(), Unmodeled> {
+    encoder.setCullMode(objc2_metal::MTLCullMode::None);
     if samples.is_single() {
         // SAFETY: per the caller.
         unsafe { encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
@@ -3402,8 +3635,7 @@ unsafe fn draw_clear(
 /// What [`State::pack`] encoded: where the packed bands are staged, the
 /// range of the mirror's data they replace and the texels written.
 struct Packed {
-    buffer: Retained<MetalBuffer>,
-    offset: usize,
+    staging: Staging,
     bands: std::ops::Range<usize>,
     texels: Rect,
 }
@@ -4063,8 +4295,16 @@ struct Feedback {
 /// Draw calls Metal counts for ([`Feedback::visibility`]); the feedback
 /// buffer is read and starts over once three quarters are used, at the
 /// next report (draws between two are fewer than the rest), and a draw
-/// past them all is counted by its fragment function.
-const VISIBILITY_DRAWS: usize = 65536;
+/// past them all is counted by its fragment function. With
+/// [`NOT_COUNTED`] as many as Metal has offsets for: past 262136 its
+/// validation refuses one, and without it the offset wraps \[observed:
+/// Apple M4 Pro\].
+const VISIBILITY_DRAWS: usize = 32767;
+/// The offset in [`Feedback::visibility`] given with the mode that counts
+/// nothing: past the results of draws. A draw in that mode after a counted
+/// one of its pass leaves 0 there \[observed: Apple M4 Pro\], which would
+/// lose what a draw of an earlier pass counted.
+const NOT_COUNTED: usize = 8 * VISIBILITY_DRAWS;
 
 impl Feedback {
     /// Whether the buffer is to be read and started over before the
@@ -4096,6 +4336,10 @@ impl Feedback {
 }
 
 /// A signal whose write-backs wait for the GPU ([`Renderer::release`]).
+/// What it is yet to take stays as it is until it is finished: the bytes
+/// staged for it in the arena ([`Staging`]), and the feedback buffer's
+/// counts of its reports, whose slots start over only once none is queued
+/// ([`Renderer::write_back`]).
 struct Pending {
     /// The command buffer whose work they wait for (`None`: nothing of
     /// their own, only the signals before).
@@ -4103,7 +4347,7 @@ struct Pending {
     /// Targets packed, as [`State::pack`] packs them.
     residents: Vec<PendingResident>,
     /// Global memory regions, and where their bytes were copied to.
-    regions: Vec<((u64, u32), Retained<MetalBuffer>, usize)>,
+    regions: Vec<((u64, u32), Staging)>,
     reports: Vec<Report>,
     /// Texture fault words of the draws before it.
     faults: Vec<Faults>,
@@ -4126,16 +4370,7 @@ struct PendingResident {
 /// [`State::pack`] read it), and the packed texels from there to guest
 /// memory.
 fn store_staged(window: &mut Window, packed: Packed, memory: &dyn GpuMemory) -> Result<(), Unmodeled> {
-    let length = packed.bands.len();
-    // SAFETY: the staging range holds `length` bytes the finished GPU work
-    // wrote; nothing else uses it until the arena hands it out again.
-    let staged = unsafe {
-        std::slice::from_raw_parts(
-            packed.buffer.contents().as_ptr().cast::<u8>().add(packed.offset),
-            length,
-        )
-    };
-    window.data_mut()[packed.bands].copy_from_slice(staged);
+    window.data_mut()[packed.bands].copy_from_slice(packed.staging.bytes());
     window.store_rect(memory, packed.texels)
 }
 
@@ -4173,6 +4408,9 @@ fn finish(
             ));
         }
     }
+    // Targets made at the memory written since the write-back was queued:
+    // what it changes there is no other use of it.
+    let owners = state.owners(memory, &pending.extents);
     for resident in pending.residents.drain(..) {
         // Its bytes, whatever format the resident there has now.
         let found = state
@@ -4180,9 +4418,15 @@ fn finish(
             .iter_mut()
             .find(|r| r.surface == resident.surface && r.log2 == resident.log2);
         match found {
-            Some(r) if !r.mirror.data().is_empty() => {
+            // Its mirror is what memory held, or is given all of it.
+            Some(r)
+                if !r.mirror.data().is_empty()
+                    && (r.ends.is_none()
+                        || resident.packed.bands.len() == r.mirror.data().len()) =>
+            {
                 r.store_packed(resident.packed, memory)?;
                 r.pending = r.pending.saturating_sub(1);
+                r.ends = None;
                 // Memory now holds the mirror: watched from here on
                 // \[assumption: no other agent writes the surface while its
                 // write-back lands, so none slips in before the watch\].
@@ -4190,9 +4434,10 @@ fn finish(
                 let mark = memory.watch(start, (end - start) as usize);
                 r.stamp = Some(writes.stamp().watched(mark));
             }
-            // Dropped since, or its mirror out for a comparison with
-            // memory (`Renderer::residents`, which finds memory changed
-            // and reloads): its bands as the pack staged them.
+            // Dropped since, replaced whole since, or its mirror out for a
+            // comparison with memory (`Renderer::residents`, which finds
+            // memory changed and reloads): its bands as the pack staged
+            // them.
             found => {
                 if let Some(r) = found {
                     r.pending = r.pending.saturating_sub(1);
@@ -4208,15 +4453,8 @@ fn finish(
             }
         }
     }
-    for (key, staging, offset) in &pending.regions {
-        // SAFETY: the copy of the region's bytes the finished GPU work
-        // made.
-        let staged = unsafe {
-            std::slice::from_raw_parts(
-                staging.contents().as_ptr().cast::<u8>().add(*offset),
-                key.1 as usize,
-            )
-        };
+    for (key, staging) in &pending.regions {
+        let staged = staging.bytes();
         let region = state
             .globals
             .as_mut()
@@ -4254,6 +4492,7 @@ fn finish(
             }
         }
     }
+    state.claim_again(memory, writes, &owners);
     Ok(())
 }
 
@@ -4279,7 +4518,8 @@ impl Report {
 /// refuses a trap (the address of an instruction neither renderer models
 /// that was executed, or bit 30 with the address of a texture query of a
 /// handle that names no texture), writes the reports that waited for
-/// their counts to guest memory, and frees the slots.
+/// their counts to guest memory, and frees the slots: no queued write-back
+/// ([`Pending`]) may have reports waiting for them any more.
 fn resolve_feedback(state: &mut State, memory: &dyn GpuMemory) -> Result<(), Unmodeled> {
     let Some(feedback) = &mut state.feedback else {
         return Ok(());
@@ -4803,18 +5043,59 @@ unsafe fn bind(
     Ok(())
 }
 
+/// A chunk of the [`Arena`].
+struct Chunk {
+    buffer: Retained<MetalBuffer>,
+    /// The serial of the last command buffer that may use it (see
+    /// [`Arena::committed`]).
+    last: u64,
+    /// Shared with every [`Staging`] in it.
+    staged: Arc<()>,
+}
+
+impl Chunk {
+    /// Whether it may be filled again, every command buffer up to serial
+    /// `done` having completed.
+    fn is_free(&self, done: u64) -> bool {
+        self.last <= done && Arc::strong_count(&self.staged) == 1
+    }
+}
+
+/// Bytes of the [`Arena`] the GPU writes for the CPU to take once it is
+/// done. Their chunk is not filled again while this lives.
+struct Staging {
+    buffer: Retained<MetalBuffer>,
+    offset: usize,
+    length: usize,
+    _chunk: Arc<()>,
+}
+
+impl Staging {
+    /// The bytes, once the GPU has done the work writing them.
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the range is inside the buffer; the GPU finished, and
+        // the arena hands it out to nothing else while `self` lives.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.buffer.contents().as_ptr().cast::<u8>().add(self.offset),
+                self.length,
+            )
+        }
+    }
+}
+
 /// Shared buffer space for the data of the draws command buffers record
 /// (vertex streams, indices, large bindings, staging), handed out in
 /// order a chunk at a time: allocating a Metal buffer per binding costs a
 /// kernel call each. A chunk is filled again once every command buffer
 /// that may read it completed, which the arena learns from the command
-/// buffers committed ([`Arena::committed`]); all of them at once after a
-/// wait ([`Arena::reset`]).
+/// buffers committed ([`Arena::committed`]) or from a wait for all of
+/// them ([`Arena::reset`]), and the CPU has taken what write-backs staged
+/// in it ([`Staging`]): a queued one ([`Pending`]) does so long after the
+/// GPU is done.
 #[derive(Default)]
 struct Arena {
-    /// Chunks with the serial of the last command buffer that may read
-    /// them (see `committed`).
-    chunks: Vec<(Retained<MetalBuffer>, u64)>,
+    chunks: Vec<Chunk>,
     /// The chunk being filled and the bytes used of it.
     current: usize,
     used: usize,
@@ -4854,28 +5135,44 @@ impl Arena {
         let length = length.max(4);
         let serial = self.committed + 1;
         loop {
-            if let Some((chunk, last)) = self.chunks.get_mut(self.current) {
+            if let Some(chunk) = self.chunks.get_mut(self.current) {
                 let offset = self.used.next_multiple_of(Self::ALIGN);
-                if offset + length <= chunk.length() {
+                if offset + length <= chunk.buffer.length() {
                     self.used = offset + length;
-                    *last = serial;
-                    return Ok((chunk.clone(), offset));
+                    chunk.last = serial;
+                    return Ok((chunk.buffer.clone(), offset));
                 }
             }
             self.next_chunk(length)?;
         }
     }
 
+    /// `space`, the `length` bytes handed out last, for the GPU to fill
+    /// and the CPU to read: handed out again only once that is dropped.
+    fn stage(&self, space: (Retained<MetalBuffer>, usize), length: usize) -> Staging {
+        let (buffer, offset) = space;
+        Staging {
+            buffer,
+            offset,
+            length,
+            _chunk: Arc::clone(&self.chunks[self.current].staged),
+        }
+    }
+
     /// Moves on to a chunk of at least `length` bytes no command buffer
-    /// still to complete reads: a free one, or a new one.
+    /// still to complete reads and no [`Staging`] lies in: a free one, or
+    /// a new one.
     fn next_chunk(&mut self, length: usize) -> Result<(), Unmodeled> {
         self.poll();
         let done = self.done;
         // An oversized chunk is not kept once done.
         let mut index = 0;
         while index < self.chunks.len() {
-            let (chunk, last) = &self.chunks[index];
-            if *last <= done && chunk.length() > Self::CHUNK && index != self.current {
+            let chunk = &self.chunks[index];
+            if chunk.last <= done
+                && chunk.buffer.length() > Self::CHUNK
+                && index != self.current
+            {
                 self.chunks.remove(index);
                 if index < self.current {
                     self.current -= 1;
@@ -4889,8 +5186,8 @@ impl Arena {
             .map(|step| (self.current + step) % count.max(1))
             .find(|&i| {
                 i != self.current
-                    && self.chunks[i].1 <= done
-                    && self.chunks[i].0.length() >= length
+                    && self.chunks[i].is_free(done)
+                    && self.chunks[i].buffer.length() >= length
             });
         self.current = match free {
             Some(index) => index,
@@ -4903,7 +5200,12 @@ impl Arena {
                     )
                     .ok_or_else(|| Unmodeled("Metal: buffer allocation failed".into()))?;
                 let at = (self.current + 1).min(count);
-                self.chunks.insert(at, (chunk, 0));
+                let chunk = Chunk {
+                    buffer: chunk,
+                    last: 0,
+                    staged: Arc::default(),
+                };
+                self.chunks.insert(at, chunk);
                 at
             }
         };
@@ -4932,13 +5234,20 @@ impl Arena {
         }
     }
 
-    /// Every command buffer committed completed: every chunk is free;
-    /// an oversized one is dropped.
+    /// Every command buffer committed completed: filling starts over with
+    /// the first free chunk; an oversized chunk is dropped (a [`Staging`]
+    /// in it keeps its buffer).
     fn reset(&mut self) {
         self.flight.clear();
         self.done = self.committed;
-        self.chunks.retain(|(chunk, _)| chunk.length() <= Self::CHUNK);
-        self.current = 0;
+        self.chunks
+            .retain(|chunk| chunk.buffer.length() <= Self::CHUNK);
+        let done = self.done;
+        self.current = self
+            .chunks
+            .iter()
+            .position(|chunk| chunk.is_free(done))
+            .unwrap_or(self.chunks.len());
         self.used = 0;
     }
 
@@ -4947,7 +5256,7 @@ impl Arena {
     fn chunks_in_use(&mut self) -> usize {
         self.poll();
         let done = self.done;
-        self.chunks.iter().filter(|(_, last)| *last > done).count()
+        self.chunks.iter().filter(|chunk| chunk.last > done).count()
     }
 }
 
@@ -5057,6 +5366,18 @@ fn overlap(a: (u64, u64), b: (u64, u64)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
 
+/// The part of `start..end` whose pages of the write watch
+/// ([`crate::memory`]) hold nothing beside it; none unless its start comes
+/// before its end. Those are pages of DRAM, into which a GPU address need
+/// not lie as far as into its own (the GPU maps 4 KiB pages too), so what
+/// is a page or more from both ends is taken \[assumption: the DRAM of a
+/// surface is contiguous. Where it is not, a write beside a piece of it
+/// may be taken for one to the surface\].
+fn whole_pages((start, end): (u64, u64)) -> (u64, u64) {
+    let page = crate::hvf::page_size();
+    (start + page, end.saturating_sub(page))
+}
+
 /// Engine memory for a channel with a Metal renderer: flushes dirty
 /// render targets before any access that overlaps them.
 pub struct Coherent<'a> {
@@ -5113,6 +5434,42 @@ impl GpuMemory for Coherent<'_> {
 
     fn guard(&self, address: u64, len: usize) -> Option<crate::memory::DramGuard> {
         self.memory.guard(address, len)
+    }
+}
+
+/// Engine memory for write-backs no work of the channel asks for
+/// ([`Renderer::reveal`], [`Renderer::settle_for_snapshot`]): what belongs
+/// where nothing is mapped is forgotten.
+struct Forgetting<'a>(&'a dyn GpuMemory);
+
+impl GpuMemory for Forgetting<'_> {
+    fn read(&self, address: u64, buffer: &mut [u8]) -> Option<()> {
+        self.0.read(address, buffer)
+    }
+
+    fn write(&self, address: u64, data: &[u8]) -> Option<()> {
+        let _ = self.0.write(address, data);
+        Some(())
+    }
+
+    fn probe(&self, address: u64, buffer: &mut [u8]) -> Option<()> {
+        self.0.probe(address, buffer)
+    }
+
+    fn equals(&self, address: u64, expected: &[u8]) -> Option<bool> {
+        self.0.equals(address, expected)
+    }
+
+    fn watch(&self, address: u64, len: usize) -> Option<WatchMark> {
+        self.0.watch(address, len)
+    }
+
+    fn unwritten_since(&self, address: u64, len: usize, mark: WatchMark) -> bool {
+        self.0.unwritten_since(address, len, mark)
+    }
+
+    fn guard(&self, address: u64, len: usize) -> Option<DramGuard> {
+        self.0.guard(address, len)
     }
 }
 

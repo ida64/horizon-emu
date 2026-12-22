@@ -1557,9 +1557,33 @@ fn native(
     for surface in surfaces.iter().chain(depth.iter().map(|(s, _)| s)) {
         bounds = bounds.intersect(&samples.pixels(surface));
     }
-    if bounds.is_empty() {
+    // Metal's viewport is the whole target, so its own clipping does not
+    // cut at the guest's. Triangles are cut there by the scissor: a sample
+    // is in the part of a triangle inside the x and y planes when it is in
+    // the triangle and in the rectangle the planes leave of the window.
+    // The samples of a pixel have scissors of their own (`metal::draw`),
+    // of which this is the union. (Points are not cut: see `setup_points`.)
+    let bounds = match clip.viewport {
+        Some(viewport) if points.is_none() => samples.positions[..samples.count()]
+            .iter()
+            .map(|&position| bounds.intersect(&raster::rectangle_pixels(viewport, position)))
+            .filter(|pixels| !pixels.is_empty())
+            .reduce(|a, b| Rect {
+                x0: a.x0.min(b.x0),
+                y0: a.y0.min(b.y0),
+                x1: a.x1.max(b.x1),
+                y1: a.y1.max(b.y1),
+            }),
+        _ => (!bounds.is_empty()).then_some(bounds),
+    };
+    let Some(bounds) = bounds else {
+        // What the vertex program stores is stored without a pixel too.
+        let stores = |mnemonic| matches!(mnemonic, "STG" | "ST" | "RED" | "ATOM");
+        if vertex.mnemonics().any(stores) {
+            return fall_back("global memory stores of a draw without pixels");
+        }
         return Ok(true);
-    }
+    };
     let size = samples.pixels(
         surfaces
             .first()
@@ -1666,6 +1690,7 @@ fn native(
             2.0 / size.y1 as f32,
             if depth_clip && !zero_to_w { 1.0 } else { 0.0 },
         ],
+        viewport: clip.viewport,
         instance: batch.instance,
         fetch_instance,
         instances,
@@ -2388,6 +2413,9 @@ struct Clip {
     user: Vec<usize>,
     scale: [f32; 3],
     offset: [f32; 3],
+    /// The window rectangle (left, top, right, bottom) the planes that clip
+    /// x and y to -w..w leave, if they are among `planes`: the viewport.
+    viewport: Option<[f32; 4]>,
 }
 
 impl Clip {
@@ -2464,11 +2492,21 @@ impl Clip {
         // w above a small positive bound, so the perspective divide is
         // finite.
         planes.push(ClipPlane::Homogeneous([0.0, 0.0, 0.0, 1.0], -1e-6));
+        let viewport = clip_xy.then(|| {
+            let half = [scale[0].abs(), scale[1].abs()];
+            [
+                offset[0] - half[0],
+                offset[1] - half[1],
+                offset[0] + half[0],
+                offset[1] + half[1],
+            ]
+        });
         Ok(Clip {
             planes,
             user,
             scale,
             offset,
+            viewport,
         })
     }
 

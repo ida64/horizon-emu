@@ -187,7 +187,10 @@ impl<const L: usize> Machine<'_, L> {
                 );
                 return Ok(());
             }
-            let params = if gradient {
+            // `TXD`: the register after the coordinates holds an array's
+            // layer in its low half and, with AOFFI, the offsets in its
+            // high half. With neither it is no operand.
+            let params = if gradient && (array || offset_mode != 0) {
                 m.r(l, a + u32::from(bindless) + n as u32)
             } else {
                 0
@@ -202,14 +205,14 @@ impl<const L: usize> Machine<'_, L> {
                 lod_value = m.r(l, rb);
                 rb += 1;
             }
-            let packed = if gradient {
+            let packed = if offset_mode == 0 {
+                0
+            } else if gradient {
                 params >> 16
-            } else if offset_mode != 0 {
+            } else {
                 let p = m.r(l, rb);
                 rb += 1;
                 p
-            } else {
-                0
             };
             let offset = offsets(
                 packed,

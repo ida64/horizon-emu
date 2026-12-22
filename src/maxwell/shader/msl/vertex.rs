@@ -264,10 +264,11 @@ impl NativeVertex {
     /// [`INDEXED_WORD`] of buffer 29 not 0), what to add to one for the
     /// fetch index and for the vertex ID (`SET_GLOBAL_BASE_VERTEX_INDEX`,
     /// `SET_VERTEX_ID_BASE`; modulo 2^32 as `pipeline::indexed_element`);
-    /// buffer 1 the viewport as ten
+    /// buffer 1 the viewport as nine
     /// floats (scale x, y, z, offset x, y, z, 2 / target width, 2 / target
-    /// height, 1 for clipping z to -w..w rather than 0..w, and the layer as
-    /// a `uint`); `2 + slot` the vertex stage's constant buffers and 20
+    /// height, 1 for clipping z to -w..w rather than 0..w) and two `uint`s
+    /// (the layer, and 1 for dropping points outside the viewport);
+    /// `2 + slot` the vertex stage's constant buffers and 20
     /// their sizes, as for the fragment function; buffer 29 the draw's
     /// words: the instance ID, the instance per-instance streams step by
     /// (with `SET_GLOBAL_BASE_INSTANCE_INDEX`), then per stream slot the
@@ -287,6 +288,14 @@ impl NativeVertex {
     /// perspective input is handed on as its value times 1/w and a\[0x7c\]
     /// as 1/w, all interpolated linearly in the window, which is what
     /// `IPA` reads of them (the planes of `pipeline::primitive_planes`).
+    /// A flat input is handed on as its word, a `uint`: it may be an
+    /// integer, and Metal need not keep the bits of a float that is a
+    /// subnormal or a NaN \[inference: its specification lets subnormals
+    /// be flushed and leaves NaN payloads open\].
+    ///
+    /// Metal's clipping of x and y is thus to the target, not to the
+    /// draw's viewport: where the draw is clipped to that, triangles are
+    /// cut by the scissor (`pipeline::native`).
     ///
     /// With `point` (a size in pixels, and whether point sprites) each
     /// vertex is a point: Metal's square, placed as `pipeline::point_rule`
@@ -300,7 +309,9 @@ impl NativeVertex {
     /// pixel, so that a pixel center on its top or left edge is inside
     /// and one on its bottom or right edge is not, as the top-left rule
     /// decides (corners on the grid are 1/256 apart from pixel centers,
-    /// or on them).
+    /// or on them). Of a draw clipped to its viewport, a point outside it
+    /// (|x| or |y| > w) is dropped, as `pipeline::setup_points` drops it:
+    /// put so far left of any target that its square reaches none.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         vertex: &TranslatedVertex,
@@ -321,13 +332,15 @@ impl NativeVertex {
             let _ = writeln!(s, "    float point_size [[point_size]];");
         }
         for (k, &(word, mode)) in varyings.iter().enumerate() {
-            let qualifier = match mode {
-                Interpolation::Perspective | Interpolation::Linear => "center_no_perspective",
-                Interpolation::Flat => "flat",
+            let (kind, qualifier) = match mode {
+                Interpolation::Perspective | Interpolation::Linear => {
+                    ("float", "center_no_perspective")
+                }
+                Interpolation::Flat => ("uint", "flat"),
                 _ => continue,
             };
             if is_generic(word) {
-                let _ = writeln!(s, "    float v{k} [[{qualifier}]];");
+                let _ = writeln!(s, "    {kind} v{k} [[{qualifier}]];");
             }
         }
         if !clip_words.is_empty() {
@@ -492,7 +505,7 @@ impl NativeVertex {
                 let shift = if extent { " - 1.0f / 1024.0f" } else { "" };
                 let _ = writeln!(
                     s,
-                    "    {{\n    float p = {x} * out.inv_w * view[0] + view[3];\n    const float2 ex = float2({snap});\n    p = {y} * out.inv_w * view[1] + view[4];\n    const float2 ey = float2({snap});\n    out.position.x = ((ex.x + ex.y) * 0.5f{shift}) * view[6] * cw - cw;\n    out.position.y = cw - ((ey.x + ey.y) * 0.5f{shift}) * view[7] * cw;\n    out.point_size = ex.y - ex.x;\n    }}"
+                    "    if (as_type<uint>(view[10]) != 0u && (fabs({x}) > cw || fabs({y}) > cw)) {{\n    out.position = float4(-1024.0f, 0.0f, 0.0f, 1.0f);\n    out.point_size = 1.0f;\n    }} else {{\n    float p = {x} * out.inv_w * view[0] + view[3];\n    const float2 ex = float2({snap});\n    p = {y} * out.inv_w * view[1] + view[4];\n    const float2 ey = float2({snap});\n    out.position.x = ((ex.x + ex.y) * 0.5f{shift}) * view[6] * cw - cw;\n    out.position.y = cw - ((ey.x + ey.y) * 0.5f{shift}) * view[7] * cw;\n    out.point_size = ex.y - ex.x;\n    }}"
                 );
             }
             if layered {
@@ -506,8 +519,11 @@ impl NativeVertex {
                     Interpolation::Perspective => {
                         let _ = writeln!(s, "    out.v{k} = as_type<float>(o{word}) * out.inv_w;");
                     }
-                    Interpolation::Linear | Interpolation::Flat => {
+                    Interpolation::Linear => {
                         let _ = writeln!(s, "    out.v{k} = as_type<float>(o{word});");
+                    }
+                    Interpolation::Flat => {
+                        let _ = writeln!(s, "    out.v{k} = o{word};");
                     }
                     _ => {}
                 }
@@ -523,24 +539,27 @@ impl NativeVertex {
         })
     }
 
-    /// What `IPA` of plane `k`, word `word`, reads in the fragment
+    /// The bits `IPA` of plane `k`, word `word`, reads in the fragment
     /// function: the window position for a\[0x70\]-a\[0x78\], 1/w for
-    /// a\[0x7c\], a varying for an interpolated generic input, else 0 (an
-    /// input nothing provides: the plane rasterization leaves 0 there).
+    /// a\[0x7c\], a varying for an interpolated or flat generic input,
+    /// else 0 (an input nothing provides: the plane rasterization leaves 0
+    /// there).
     pub(super) fn varying(&self, word: u32, k: usize) -> String {
+        let float = |value: &str| format!("as_type<uint>({value})");
         match word {
-            0x1C => "in.position.x".into(),
-            0x1D => "in.position.y".into(),
-            0x1E => "in.depth".into(),
-            0x1F => "in.inv_w".into(),
+            0x1C => float("in.position.x"),
+            0x1D => float("in.position.y"),
+            0x1E => float("in.depth"),
+            0x1F => float("in.inv_w"),
             _ => match self.varyings.get(k) {
-                Some(&(
-                    w,
-                    Interpolation::Perspective | Interpolation::Linear | Interpolation::Flat,
-                )) if w == word && is_generic(word) => {
-                    format!("in.v{k}")
-                }
-                _ => "0.0f".into(),
+                Some(&(w, mode)) if w == word && is_generic(word) => match mode {
+                    Interpolation::Perspective | Interpolation::Linear => {
+                        float(&format!("in.v{k}"))
+                    }
+                    Interpolation::Flat => format!("in.v{k}"),
+                    _ => "0u".into(),
+                },
+                _ => "0u".into(),
             },
         }
     }

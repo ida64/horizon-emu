@@ -785,6 +785,7 @@ impl Writer<'_> {
             | Op::PopcR
             | Op::FloR
             | Op::ImulR
+            | Op::ImadR
             | Op::R2pR
             | Op::P2rR
             | Op::Psetp => Form::R,
@@ -798,6 +799,7 @@ impl Writer<'_> {
             | Op::PopcI
             | Op::FloI
             | Op::ImulI
+            | Op::ImadI
             | Op::R2pI
             | Op::P2rI => Form::I,
             Op::BfeC
@@ -811,9 +813,12 @@ impl Writer<'_> {
             | Op::PopcC
             | Op::FloC
             | Op::ImulC
+            | Op::ImadC
             | Op::R2pC
             | Op::P2rC => Form::C,
-            Op::BfiRc | Op::XmadRc | Op::IcmpRc | Op::FcmpRc | Op::LeaHiC => Form::Rc,
+            Op::BfiRc | Op::XmadRc | Op::ImadRc | Op::IcmpRc | Op::FcmpRc | Op::LeaHiC => {
+                Form::Rc
+            }
             Op::FcmpI => Form::F,
             Op::LeaR | Op::LeaHiR => Form::R,
             Op::LeaI => Form::I,
@@ -863,6 +868,15 @@ impl Writer<'_> {
             }
             Op::FloR | Op::FloI | Op::FloC | Op::ImulR | Op::ImulI | Op::ImulC => {
                 self.require(!cc, "condition code write")?
+            }
+            Op::ImadR | Op::ImadI | Op::ImadC | Op::ImadRc => {
+                self.require(!cc, "condition code write")?;
+                self.require(!bit(w, 49), "X")?;
+                self.require(!bit(w, 50), "SAT")?;
+                self.require(
+                    !(bit(w, 51) && (bit(w, 54) || bit(w, 52))),
+                    "negated product with HI or -C",
+                )?;
             }
             Op::LeaR | Op::LeaI | Op::LeaC | Op::LeaHiR | Op::LeaHiC => {
                 self.require(!cc, "condition code write")?;
@@ -1052,6 +1066,25 @@ impl Writer<'_> {
                 } else {
                     "uint v = mulhi(a, b);"
                 });
+            }
+            Op::ImadR | Op::ImadI | Op::ImadC | Op::ImadRc => {
+                let wide = |v: &str, signed: bool| {
+                    if signed {
+                        format!("ulong(long(as_type<int>({v})))")
+                    } else {
+                        format!("ulong({v})")
+                    }
+                };
+                let product = if bit(w, 54) {
+                    let (a, b) = (wide("a", bit(w, 48)), wide("b", bit(w, 53)));
+                    format!("uint(({a} * {b}) >> 32)")
+                } else if bit(w, 51) {
+                    "(0u - a * b)".into()
+                } else {
+                    "a * b".into()
+                };
+                let sign = if bit(w, 52) { "-" } else { "+" };
+                self.line(&format!("uint v = {product} {sign} c;"));
             }
             Op::LeaR | Op::LeaI | Op::LeaC => {
                 let offset = if bit(w, 45) { "(0u - a)" } else { "a" };

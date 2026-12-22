@@ -7,7 +7,9 @@ use std::{fs::File, path::Path};
 
 use horizon_emu::{
     homebrew::{
-        self, firmware,
+        self,
+        counter_frequency::{self, Reads},
+        firmware,
         program::{self, Identity},
     },
     image::KernelImage,
@@ -15,6 +17,7 @@ use horizon_emu::{
     nand::{self, Overlay},
     sdcard,
     soc::sdcard::SdCardImage,
+    timer::COUNTER_HZ,
 };
 
 pub const USAGE: &str = "\
@@ -40,6 +43,11 @@ running programs Nintendo did not sign (horizon_emu::homebrew):
   --homebrew NRO      run homebrew the way Atmosphere does: hbloader in
                       place of the Album applet loads NRO as sdmc:/hbmenu.nro,
                       from a 4 GiB microSD card made in memory (no --sd).
+                      A program that asks for the frequency of the system
+                      counter gets the console's from that card, where it
+                      is changed for it (the files given stay as they are),
+                      but the Mac's from a card of your own (--sd), where
+                      SDL programs therefore run at the wrong speed.
                       Implies --homebrew-keys, --disable-program-verification
                       and --replace-program 010000000000100D=HBL
   --homebrew-in PROGRAM_ID
@@ -202,25 +210,34 @@ impl HomebrewOptions {
     }
 
     /// For `--homebrew`, a 4 GiB card with the NRO as `/hbmenu.nro`, where
-    /// hbloader looks for it, and `/switch/` with the `--homebrew-app`s.
-    pub fn sd_card(&self) -> Result<Option<SdCardImage>, String> {
+    /// hbloader looks for it, and `/switch/` with the `--homebrew-app`s;
+    /// and a line for each change made to them.
+    pub fn sd_card(&self) -> Result<(Option<SdCardImage>, Vec<String>), String> {
         let Some(nro) = &self.homebrew else {
             if let Some(app) = self.apps.first() {
                 return Err(format!("--homebrew-app {app} goes with --homebrew"));
             }
-            return Ok(None);
+            return Ok((None, Vec::new()));
         };
-        let read = |path: &String| {
-            std::fs::read(path).map_err(|error| format!("--homebrew {path}: {error}"))
-        };
-        let menu = read(nro)?;
+        let (image, report) = self.card_image(nro)?;
+        let card = SdCardImage::memory(image).map_err(|error| format!("--homebrew: {error}"))?;
+        Ok((Some(card), report))
+    }
+
+    /// The contents of the card with `nro` as `/hbmenu.nro`, and the lines
+    /// [`HomebrewOptions::sd_card`] reports.
+    fn card_image(&self, nro: &str) -> Result<(Vec<u8>, Vec<String>), String> {
+        let mut report = Vec::new();
+        let menu = program_for_card(nro, "/hbmenu.nro", &mut report)?;
         let mut apps = Vec::new();
         for app in &self.apps {
             let name = Path::new(app)
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| format!("--homebrew-app {app}: no file name"))?;
-            apps.push((format!("/switch/{name}"), read(app)?));
+            let path = format!("/switch/{name}");
+            let program = program_for_card(app, &path, &mut report)?;
+            apps.push((path, program));
         }
         let mut files: Vec<(&str, &[u8])> = vec![("/hbmenu.nro", &menu), ("/switch/", &[])];
         files.extend(
@@ -229,11 +246,94 @@ impl HomebrewOptions {
         );
         let image = sdcard::image_with_files(SD_CARD_SIZE, &files)
             .map_err(|error| format!("--homebrew: {error}"))?;
-        SdCardImage::memory(image)
-            .map(Some)
-            .map_err(|error| format!("--homebrew: {error}"))
+        Ok((image, report))
     }
+}
+
+/// The NRO of the host file `nro` as it goes on the card at `path`: with
+/// the console's counter frequency ([`counter_frequency`]). What that
+/// changed is added to `report`.
+fn program_for_card(nro: &str, path: &str, report: &mut Vec<String>) -> Result<Vec<u8>, String> {
+    let mut program = std::fs::read(nro).map_err(|error| format!("--homebrew {nro}: {error}"))?;
+    let Reads { patched, left } = counter_frequency::patch_nro(&mut program);
+    if patched > 0 {
+        report.push(format!(
+            "sdmc:{path}: {patched} reads of CNTFRQ_EL0 now give the console's {COUNTER_HZ} Hz"
+        ));
+    }
+    if left > 0 {
+        report.push(format!(
+            "sdmc:{path}: {left} reads of CNTFRQ_EL0 still give the host's frequency, with which \
+             the program measures time wrongly: its code has no room to change them"
+        ));
+    }
+    Ok(program)
 }
 
 /// Size of the card `--homebrew` makes.
 const SD_CARD_SIZE: u64 = 4 << 30;
+
+#[cfg(test)]
+mod tests {
+    use horizon_emu::nand::fat::MountedFat32;
+
+    use super::*;
+
+    /// An NRO of one page of text: `MRS X<register>, CNTFRQ_EL0`, `RET`.
+    fn nro(register: u8) -> Vec<u8> {
+        let mut nro = vec![0; 0x1000];
+        nro[0x10..0x14].copy_from_slice(b"NRO0");
+        for size_at in [0x18, 0x24] {
+            nro[size_at..size_at + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        }
+        nro[0x80..0x88].copy_from_slice(&[register, 0xE0, 0x3B, 0xD5, 0xC0, 0x03, 0x5F, 0xD6]);
+        nro
+    }
+
+    /// `--homebrew` and `--homebrew-app` alike put a changed copy on the
+    /// card; the user's files stay as they are.
+    #[test]
+    fn programs_on_the_card_have_the_consoles_counter_frequency() {
+        let host = |name: &str| {
+            std::env::temp_dir()
+                .join(format!(
+                    "horizon-emu-homebrew-{}-{name}",
+                    std::process::id()
+                ))
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        let (menu, app) = (host("menu.nro"), host("app.nro"));
+        std::fs::write(&menu, nro(0)).unwrap();
+        std::fs::write(&app, nro(9)).unwrap();
+        let options = HomebrewOptions {
+            homebrew: Some(menu.clone()),
+            apps: vec![app.clone()],
+            ..Default::default()
+        };
+        let made = options.card_image(&menu);
+        let after = [&menu, &app].map(|path| std::fs::read(path).unwrap());
+        std::fs::remove_file(&menu).unwrap();
+        std::fs::remove_file(&app).unwrap();
+        assert_eq!(after, [nro(0), nro(9)]);
+
+        let (image, report) = made.unwrap();
+        let volume = sdcard::open_volume(image).unwrap().finish().unwrap();
+        let mut volume = MountedFat32::open(volume).unwrap();
+        let app_name = Path::new(&app).file_name().unwrap().to_str().unwrap();
+        let on_card = ["/hbmenu.nro", &format!("/switch/{app_name}")];
+        for ((path, register), original) in on_card.into_iter().zip([0, 9]).zip(after) {
+            let program = volume.read(path, usize::MAX).unwrap();
+            assert_eq!(program.len(), original.len());
+            let word = |at: usize| u32::from_le_bytes(program[at..at + 4].try_into().unwrap());
+            // `LDR W<register>, literal`, forward or back.
+            let load = word(0x80);
+            assert_eq!(load & 0xFF00_001F, 0x1800_0000 | register, "{path}");
+            let words = ((load << 8) as i32) >> 13;
+            assert_eq!(word((0x80 + 4 * words) as usize), 19_200_000, "{path}");
+            assert_eq!(word(0x84), 0xD65F_03C0, "{path}");
+        }
+        assert_eq!(report.len(), 2, "{report:?}");
+    }
+}

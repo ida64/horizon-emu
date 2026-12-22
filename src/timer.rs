@@ -11,6 +11,31 @@
 //! enabled a guest hypervisor could program `CNTHCTL_EL2` and `CNTVOFF_EL2`,
 //! still at the host's rate, and the framework shows its guests no FEAT_ECV
 //! (`ID_AA64MMFR0_EL1.ECV` is 0), so not even a physical counter offset.
+//!
+//! # The counter's frequency
+//!
+//! Programs do read `CNTFRQ_EL0`: libnx's `armGetSystemTickFreq` is that
+//! instruction, and SDL divides the counter by it. They get the host's
+//! value, 24 000 000 (measured at EL0 and at EL1 on an M4 Pro under macOS
+//! 27.2; `tests/vcpu_state.rs`), because the register can be neither set
+//! nor trapped. `hv_vcpu_set_sys_reg` refuses it (`HV_BAD_ARGUMENT`), and
+//! only the highest exception level may write it: measured, a guest's write
+//! is undefined at EL1, and at EL2 too in a VM that has one. The
+//! architecture has one trap, for EL0 while `CNTKCTL_EL1` keeps both
+//! counters from it, and that goes to the guest's own EL1, whose kernel has
+//! to leave the counter open to programs anyway.
+//!
+//! So the instruction is replaced in the programs the emulator itself puts
+//! on a card, those of `--homebrew` and `--homebrew-app`
+//! ([`crate::homebrew::counter_frequency`]). What is loaded another way
+//! still sees the host's frequency, and measures time wrongly by it (at
+//! 24 MHz, 0.8 of the time that passed): programs on a card image of the
+//! user's (`--sd`, also one `format-sd` made), sent over the network or
+//! written by the guest, the ExeFS of `--hbl` and `--replace-program`,
+//! installed titles, and code a program generates. Not affected are
+//! programs that take 19.2 MHz as given, as libnx's own clocks do, and the
+//! firmware: neither its kernel nor any of its modules searched for the
+//! instruction (23.5.0's filesystem process and loader among them) has it.
 
 use std::{
     sync::{

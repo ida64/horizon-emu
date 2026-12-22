@@ -43,14 +43,16 @@ use super::{PT, RZ, SLOTS, Stage, TextureKind, Writer};
 impl Writer<'_> {
     /// `IPA`: the attribute's value at the pixel center or, CENTROID, at
     /// the centroid (see `exec::Machine::ipa`), optionally multiplied by
-    /// a register, optionally saturated. The value is the macro
-    /// `IPA{k}` (`IPAC{k}` for CENTROID) of plane `k`, which
-    /// `Translated::source` defines for the draw's way of interpolating.
+    /// a register, optionally saturated. The bits of the value are the
+    /// macro `IPA{k}` (`IPAC{k}` for CENTROID) of plane `k`, which
+    /// `Translated::source` defines for the draw's way of interpolating;
+    /// they are a float's only where the program calculates with them
+    /// (a flat input may be an integer).
     pub(super) fn ipa(&mut self) -> Result<(), String> {
         let w = self.word;
         let mode = bits(w, 54, 2);
         self.require(mode <= 2, "mode SC")?;
-        if mode == 2 {
+        if mode == 2 && bits(w, 28, 10) != 0x3fc {
             // `exec::Machine::ipa`: a constant input's plane has no
             // slope, so its value anywhere is the provoking vertex's.
             self.require(
@@ -67,7 +69,13 @@ impl Writer<'_> {
         self.require(bits(w, 39, 8) == RZ, "sample-offset register")?;
         let attribute = bits(w, 28, 10);
         self.require(attribute.is_multiple_of(4), "unaligned attribute")?;
-        self.require(attribute != 0x3fc, "front-facing attribute")?;
+        // `FACING`: the facing's word, defined for the draw's way of
+        // interpolating as `IPA{k}` is.
+        if attribute == 0x3fc {
+            self.require(mode != 1 && !bit(w, 51), "front-facing attribute calculated with")?;
+            self.set(bits(w, 0, 8), "FACING");
+            return Ok(());
+        }
         let word = attribute / 4;
         let plane = match self.ipa_words.iter().position(|&x| x == word) {
             Some(index) => index,
@@ -82,14 +90,18 @@ impl Writer<'_> {
         } else {
             format!("IPA{plane}")
         };
-        if mode == 1 {
-            let b = self.read(rb);
-            value = format!("({value} * as_type<float>({b}))");
+        if mode == 1 || bit(w, 51) {
+            let mut float = format!("as_type<float>({value})");
+            if mode == 1 {
+                let b = self.read(rb);
+                float = format!("({float} * as_type<float>({b}))");
+            }
+            if bit(w, 51) {
+                float = format!("sat({float})");
+            }
+            value = format!("as_type<uint>({float})");
         }
-        if bit(w, 51) {
-            value = format!("sat({value})");
-        }
-        self.set(rd, &format!("as_type<uint>({value})"));
+        self.set(rd, &value);
         Ok(())
     }
 
@@ -224,8 +236,9 @@ impl Writer<'_> {
     /// `coordinates` with the reference in register `reference`, at the
     /// level of detail `lod` (before the sampler's clamp): every tap
     /// compared, then filtered (`compare_sample`), by the sampler's
-    /// function, filters and range of levels the draw gives (`CMP_CFG`,
-    /// `CMP_MIN`, `CMP_MAX`).
+    /// function, filters and range of levels and the header's clamp of
+    /// the reference, which the draw gives (`CMP_CFG`, `CMP_MIN`,
+    /// `CMP_MAX`).
     fn compare_call(
         &mut self,
         slot: usize,

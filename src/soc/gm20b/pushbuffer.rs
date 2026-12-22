@@ -176,8 +176,12 @@ pub enum GpEntry {
 
 impl GpEntry {
     /// Decodes an entry. Conditional fetches and control entries other than
-    /// `NOP` are refused. The privilege, level and sync bits change nothing
-    /// for a host that executes one entry at a time to completion.
+    /// `NOP` are refused. The privilege and level bits change nothing here,
+    /// and neither does the sync bit (wait for the work before the entry,
+    /// then fetch it): entries are executed one at a time, and what that
+    /// work rendered or stored is in memory before any segment is fetched
+    /// (`Engines::before_host_read`; a semaphore release still queued may
+    /// not be).
     pub fn decode(entry: [u32; 2]) -> Result<Self, Unmodeled> {
         let [low, high] = entry;
         let length = high >> 10 & 0x1F_FFFF;

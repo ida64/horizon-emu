@@ -402,7 +402,7 @@ fn two_d_blit_converts_and_scales() {
     // Destination: A8R8G8B8 (0xCF, BGRA byte order) 4x4 at 0x8000.
     surface(&mut channel, 0x200, 0xCF, 0x8000, 4);
     call(&mut channel, &ram, 3, 0x2ac, 3);
-    // 2:1 point-sampled downscale from (0, 0), origin center.
+    // 2:1 point-sampled downscale from the center of texel (0, 0).
     for (method, value) in [
         (0x88c, 0),
         (0x8b0, 0),
@@ -420,11 +420,11 @@ fn two_d_blit_converts_and_scales() {
         call(&mut channel, &ram, 3, method, value);
     }
     call(&mut channel, &ram, 3, 0x8dc, 0);
-    // Destination pixel i samples source 2i + 1.
+    // Destination pixel i samples the center of source texel 2i.
     for y in 0..4u32 {
         for x in 0..4u32 {
-            let sx = 2 * x + 1;
-            let sy = 2 * y + 1;
+            let sx = 2 * x;
+            let sy = 2 * y;
             assert_eq!(
                 ram.bytes(0x8000 + (y * 16 + x * 4) as u64, 4),
                 vec![7, (sy * 32) as u8, (sx * 32) as u8, 255]
@@ -1180,6 +1180,107 @@ fn srgb_target_encodes_without_srgb_write() {
         frame.method(0x1614, 0);
         frame.channel.flush(&frame.ram).unwrap();
         assert_eq!(frame.pixel(20, 20).to_vec(), expected, "{kind:?}");
+    }
+}
+
+/// A clear of a target of an sRGB format stores what a quad of the same
+/// color does (red, green and blue encoded, alpha not), whole and by
+/// component, in both renderers.
+#[test]
+fn clears_of_srgb_targets_encode_as_draws_do() {
+    let mov = |rd: u64, v: f32| 0x010000000007f000u64 | (u64::from(v.to_bits()) << 20) | rd;
+    // The vertex program of `counted_xyz_quad`: attribute 0 x, y, z to the
+    // position.
+    let vs = program_bytes(
+        0x0401,
+        &[(0x18, 0x07), (0x35, 0x70)],
+        &[
+            0,
+            0xefd8_7f80_0807_ff00,
+            0xefd8_7f80_0847_ff01,
+            0xefd8_7f80_0887_ff02,
+            0,
+            0xeff0_7f80_0707_ff00,
+            0xeff0_7f80_0747_ff01,
+            0xeff0_7f80_0787_ff02,
+            0,
+            0xe300_0000_0007_000f,
+            0xe240_0fff_ff07_000f,
+            0x50b0_0000_0007_0f00,
+        ],
+    );
+    // A color and the R, G, B, A it is stored as: 0.5 encodes to 187.52
+    // of 255, 0.25 to 136.96 and 0.0015 to 4.94, and what is outside
+    // [0, 1] is clamped.
+    let cases = [
+        ([0.5f32, 0.25, 0.0015, 0.5], [188u8, 137, 5, 128]),
+        ([2.0, -1.0, 1.0, 0.25], [255, 0, 255, 64]),
+    ];
+    for kind in [super::RendererKind::Software, super::RendererKind::Metal] {
+        // A8BL8GL8RL8 and A8RL8GL8BL8.
+        for (format, order) in [(0xD6, [0, 1, 2, 3]), (0xD0, [2, 1, 0, 3])] {
+            for (color, stored) in cases {
+                let mut frame = Frame::sized_with(SIZE, SIZE, kind);
+                frame.method(0x810, format);
+                let ps = program_bytes(
+                    0x1402,
+                    &[(0x48, 15)],
+                    &[
+                        0,
+                        mov(0, color[0]),
+                        mov(1, color[1]),
+                        mov(2, color[2]),
+                        0,
+                        mov(3, color[3]),
+                        0xe300_0000_0007_000f, // EXIT
+                        0xe240_0fff_ff07_000f, // BRA to itself
+                    ],
+                );
+                frame.program(1, 0, &vs);
+                frame.program(5, 0x800, &ps);
+                // Pixels 16..40 x 16..56.
+                let quad = [
+                    -0.5, -0.5, 0.0, 0.25, -0.5, 0.0, 0.25, 0.75, 0.0, -0.5, 0.75, 0.0,
+                ];
+                frame.vertices(0x40_0000, 12, &quad, &[(0, 0x02)]);
+                frame.method(0x1618, 7);
+                frame.method(0x0d74, 0);
+                frame.method(0x0d78, 4);
+                frame.method(0x1614, 0);
+                // Clears of columns 40..48 whole, then of each component
+                // alone in two columns of 48..56 (black before).
+                let mut clear = |x0: u32, x1: u32, components: u32| {
+                    for (i, value) in color.into_iter().enumerate() {
+                        frame.method(0x0d80 + 4 * i as u32, value.to_bits());
+                    }
+                    frame.method(0x0e00, 1); // SET_SCISSOR_ENABLE(0)
+                    frame.method(0x0e04, x0 | x1 << 16);
+                    frame.method(0x0e08, SIZE << 16);
+                    frame.method(0x19d0, components << 2);
+                };
+                clear(40, 48, 0xF);
+                for component in 0..4 {
+                    clear(48 + 2 * component, 50 + 2 * component, 1 << component);
+                }
+                frame.channel.flush(&frame.ram).unwrap();
+                let pixel = |x: u32| {
+                    let texel = frame.pixel(x, 20);
+                    order.map(|byte: usize| texel[byte])
+                };
+                let what = format!("{kind:?} {format:#x} {color:?}");
+                assert_eq!(pixel(20), stored, "{what}: quad");
+                assert_eq!(pixel(44), stored, "{what}: clear");
+                for component in 0..4 {
+                    let mut expected = [0, 0, 0, 255];
+                    expected[component] = stored[component];
+                    let x = 48 + 2 * component as u32;
+                    assert_eq!(pixel(x), expected, "{what}: component {component}");
+                }
+                if let Some(metal) = &frame.channel.hooks.metal {
+                    assert_eq!(metal.fallbacks().1, vec![], "Metal did it all");
+                }
+            }
+        }
     }
 }
 
@@ -2330,12 +2431,11 @@ fn native_draws_match_software() {
     }
 }
 
-/// A frame of four instances of one quad, each moved along x by its
-/// element of a per-instance stream (divisor 1), drawn by `kind`: as the
-/// guest sends them, one batch per instance with nothing between
-/// (`held`), or each drawn before the next begins. The color target after
-/// a write-back, and how many draws Metal made.
-fn instanced_frame(kind: super::RendererKind, held: bool) -> (Vec<u8>, u64) {
+/// Four instances of one quad, each moved along x by its element of a
+/// per-instance stream (divisor 1), sent to a channel drawing with
+/// `kind`: as the guest sends them, one batch per instance with nothing
+/// between (`held`), or each drawn before the next begins.
+fn instances(kind: super::RendererKind, held: bool) -> Frame {
     let mut frame = Frame::sized_with(SIZE, SIZE, kind);
     let vs = program_bytes(
         0x0401,
@@ -2408,6 +2508,13 @@ fn instanced_frame(kind: super::RendererKind, held: bool) -> (Vec<u8>, u64) {
             }
         }
     }
+    frame
+}
+
+/// The color target of [`instances`] after a write-back, and how many
+/// draws Metal made.
+fn instanced_frame(kind: super::RendererKind, held: bool) -> (Vec<u8>, u64) {
+    let mut frame = instances(kind, held);
     frame.channel.flush(&frame.ram).unwrap();
     let draws = frame.channel.hooks.metal.as_ref().map_or(0, |metal| {
         assert_eq!(metal.cpu_vertices(), vec![], "on the native path");
@@ -2443,5 +2550,317 @@ fn instances_are_one_draw_that_draws_each() {
     }
 }
 
+/// Before the host reads memory itself, the draws held back are drawn and
+/// what they rendered there is in memory, though nothing signaled.
+#[test]
+fn a_host_read_sees_the_draws_held_back() {
+    use super::RendererKind::{Metal, Software};
+    for kind in [Software, Metal] {
+        if kind == Metal && !super::metal::available() {
+            continue;
+        }
+        let mut frame = instances(kind, true);
+        let color = [255, 128, 64, 255];
+        assert_ne!(frame.pixel(8, 32), color, "{kind:?}: held back");
+        let address = TARGET + u64::from((32 * SIZE + 8) * 4);
+        frame
+            .channel
+            .before_host_read(&frame.ram, address, 4)
+            .unwrap();
+        assert_eq!(frame.pixel(8, 32), color, "{kind:?}");
+    }
+}
+
+/// A clear is not subject to culling, whatever the draw before it in the
+/// same pass culled, in both renderers.
+#[test]
+fn a_clear_after_a_culling_draw_is_not_culled() {
+    use super::RendererKind::{Metal, Software};
+    for kind in [Software, Metal] {
+        if kind == Metal && !super::metal::available() {
+            continue;
+        }
+        // The clear's triangle faces the back for one of the two.
+        for front_face in [0x900, 0x901] {
+            let mut frame = instances(kind, true);
+            let mut call = |offset: u32, value: u32| {
+                frame.channel.call(0, offset / 4, value, &frame.ram).unwrap();
+            };
+            call(0x1918, 1); // OGL_SET_CULL
+            call(0x191c, front_face); // OGL_SET_FRONT_FACE
+            call(0x1920, 0x405); // OGL_SET_CULL_FACE BACK
+            for instance in 0..4 {
+                let subsequent = u32::from(instance != 0) << 26;
+                for (offset, value) in
+                    [(0x1618, 4 | subsequent), (0x0d74, 0), (0x0d78, 6), (0x1614, 0)]
+                {
+                    call(offset, value);
+                }
+            }
+            // Green in columns 40..48.
+            for (i, value) in [0.0f32, 1.0, 0.0, 1.0].into_iter().enumerate() {
+                call(0x0d80 + 4 * i as u32, value.to_bits());
+            }
+            call(0x0e00, 1); // SET_SCISSOR_ENABLE(0)
+            call(0x0e04, 40 | 48 << 16);
+            call(0x0e08, SIZE << 16);
+            call(0x19d0, 0xF << 2);
+            frame.channel.flush(&frame.ram).unwrap();
+            let what = format!("{kind:?} {front_face:#x}");
+            assert_eq!(frame.pixel(44, 2), [0, 255, 0, 255], "{what}");
+            assert_eq!(frame.pixel(52, 2), [0, 0, 0, 255], "{what}");
+        }
+    }
+}
+
+/// What a draw counted stays counted though a pass whose one draw Metal
+/// culls whole, and a clear in it, come before the report, in both
+/// renderers.
+#[test]
+fn clears_leave_the_counts_of_earlier_passes() {
+    const REPORT: u64 = 0x48_0000;
+    let (x0, x1) = (-1.0f32, 1.0f32);
+    // The target as four triangles: enough for Metal's vertex stage.
+    let quad: Vec<f32> = [(-1.0f32, 0.0f32), (0.0, 1.0)]
+        .into_iter()
+        .flat_map(|(y0, y1)| [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)])
+        .flat_map(|(x, y)| [x, y, 0.5])
+        .collect();
+    let draw = [(0x1618, 4), (0x0d74, 0), (0x0d78, 12), (0x1614, 0)];
+    for kind in [super::RendererKind::Software, super::RendererKind::Metal] {
+        if kind == super::RendererKind::Metal && !super::metal::available() {
+            continue;
+        }
+        let counted = |front_face: u32| {
+            // The programs of `counted_xyz_quad`, and per-instance offsets
+            // that are 0 for the one instance drawn here.
+            let mut frame = instances(kind, false);
+            frame.vertices(0x40_0000, 12, &quad, &[(0, 0x02)]);
+            frame.channel.flush(&frame.ram).unwrap();
+            let mut methods = |methods: &[(u32, u32)]| {
+                for &(offset, value) in methods {
+                    let done = frame.channel.call(0, offset / 4, value, &frame.ram);
+                    done.unwrap();
+                }
+            };
+            methods(&[
+                (0x1514, 1), // SET_ZPASS_PIXEL_COUNT ENABLE
+                (0x1530, 1), // CLEAR_REPORT_VALUE ZPASS_PIXEL_CNT
+                // A Z24S8 depth buffer, tested ALWAYS and not written.
+                (0x0fe0, 0),
+                (0x0fe4, DEPTH as u32),
+                (0x0fe8, 0x14),
+                (0x0fec, 0),
+                (0x1228, SIZE),
+                (0x122c, SIZE),
+                (0x1230, 1),
+                (0x1538, 1),
+                (0x12cc, 1),
+                (0x130c, 0x207),
+                (0x12e8, 0),
+            ]);
+            methods(&draw);
+            // The color target alone: another pass.
+            methods(&[
+                (0x12cc, 0),
+                (0x1538, 0),
+                (0x1918, 1),
+                (0x191c, front_face),
+                (0x1920, 0x405),
+            ]);
+            methods(&draw);
+            methods(&[
+                (0x19d0, 0xF << 2),
+                (0x1b00, 0),
+                (0x1b04, REPORT as u32),
+                (0x1b08, 0),
+                (0x1b0c, 2 | 2 << 23 | 1 << 28),
+            ]);
+            frame.channel.flush(&frame.ram).unwrap();
+            frame.ram.word(REPORT)
+        };
+        // The second draw is culled with one of the two front faces.
+        let mut counts = [0x900, 0x901].map(counted);
+        counts.sort();
+        assert_eq!(counts, [SIZE * SIZE, 2 * SIZE * SIZE], "{kind:?}");
+    }
+}
+
+/// The target of `frame` as `triangles` (6: a quad of two, 12: of four,
+/// enough for Metal's vertex stage), one instance.
+fn cover(frame: &mut Frame, vertices: u32) {
+    let rows = vertices / 6;
+    let quad: Vec<f32> = (0..rows)
+        .map(|row| [row, row + 1].map(|edge| edge as f32 * 2.0 / rows as f32 - 1.0))
+        .flat_map(|[y0, y1]| [(-1.0, y0), (1.0, y0), (1.0, y1), (-1.0, y0), (1.0, y1), (-1.0, y1)])
+        .flat_map(|(x, y): (f32, f32)| [x, y, 0.5])
+        .collect();
+    frame.vertices(0x40_0000, 12, &quad, &[(0, 0x02)]);
+    for (offset, value) in [(0x1618, 4), (0x0d74, 0), (0x0d78, vertices), (0x1614, 0)] {
+        frame.method(offset, value);
+    }
+    frame.channel.flush(&frame.ram).unwrap();
+}
+
+/// A pixel program that reads the facing (`IPA` CONSTANT a[0x3fc]) finds
+/// all ones for a front-facing primitive and 0 for a back-facing one, in
+/// the interpreter and on Metal, whose draw leaves nothing to the CPU:
+/// from set-up triangles and from its own vertex stage.
+#[test]
+fn pixel_programs_read_the_facing() {
+    use super::RendererKind::{Metal, Software};
+    let mov = |rd: u64, v: f32| 0x010000000007f000u64 | (u64::from(v.to_bits()) << 20) | rd;
+    let ps = program_bytes(
+        0x1402,
+        &[(0x48, 15)],
+        &[
+            0,
+            0xe083_ff80_0ff7_ff04 | 0x3fc << 28, // IPA.CONSTANT R4, a[0x3fc]
+            // LOP32I.AND R0, R4, 1.0
+            0x0400_0000_0007_0400 | u64::from(1f32.to_bits()) << 20,
+            mov(1, 0.0),
+            0,
+            mov(2, 0.0),
+            mov(3, 1.0),
+            0xe300_0000_0007_000f, // EXIT
+        ],
+    );
+    for vertices in [6, 12] {
+        let reds = [Software, Metal].map(|kind| {
+            if kind == Metal && !super::metal::available() {
+                return None;
+            }
+            Some([0x900, 0x901].map(|front_face| {
+                let mut frame = instances(kind, false);
+                frame.program(5, 0x800, &ps);
+                frame.method(0x191c, front_face);
+                cover(&mut frame, vertices);
+                if let Some(metal) = &frame.channel.hooks.metal {
+                    assert_eq!(metal.fallbacks().1, vec![]);
+                }
+                let red = frame.pixel(8, 8);
+                assert_eq!(frame.pixel(50, 50), red, "both triangles alike");
+                red
+            }))
+        });
+        let software = reds[0].unwrap();
+        let mut each = software;
+        each.sort();
+        assert_eq!(each, [[0, 0, 0, 255], [255, 0, 0, 255]], "{vertices} vertices");
+        assert_eq!(reds[1].unwrap_or(software), software, "{vertices} vertices");
+    }
+}
+
+/// Targets whose format has an unused field for alpha are cleared, drawn
+/// to and blended on Metal as by the software renderer: alpha counts as 1
+/// in a blend whatever the field holds.
+#[test]
+fn targets_without_alpha_match_software() {
+    use super::RendererKind::{Metal, Software};
+    if !super::metal::available() {
+        return;
+    }
+    let mov = |rd: u64, v: f32| 0x010000000007f000u64 | (u64::from(v.to_bits()) << 20) | rd;
+    let vs = program_bytes(
+        0x0401,
+        // Imap: attribute 0 x, y, z; Omap: position x, y, z.
+        &[(0x18, 0x07), (0x35, 0x70)],
+        &[
+            0,
+            0xefd8_7f80_0807_ff00, // ALD R0, a[0x80]
+            0xefd8_7f80_0847_ff01, // ALD R1, a[0x84]
+            0xefd8_7f80_0887_ff02, // ALD R2, a[0x88]
+            0,
+            0xeff0_7f80_0707_ff00, // AST a[0x70], R0
+            0xeff0_7f80_0747_ff01, // AST a[0x74], R1
+            0xeff0_7f80_0787_ff02, // AST a[0x78], R2
+            0,
+            0xe300_0000_0007_000f, // EXIT
+            0xe240_0fff_ff07_000f, // BRA to itself
+            0x50b0_0000_0007_0f00, // NOP
+        ],
+    );
+    // RGBX32F, RGBX16F, BGRX8, BGRX8 sRGB, RGBX8, RGBX8 sRGB.
+    for (format, bytes) in [(0xC3, 16), (0xCE, 8), (0xE6, 4), (0xE7, 4), (0xF9, 4), (0xFA, 4)] {
+        // SET_BLEND factors: destination alpha and its complement.
+        for factors in [
+            None,
+            Some((0x4304, 0x4305)),
+            Some((0x4305, 0x4304)),
+            Some((0x4308, 0x4001)),
+        ] {
+            let frames = [Software, Metal].map(|kind| {
+                // Memory for the widest texels; the target is the first
+                // SIZE rows of the viewport.
+                let mut frame = Frame::sized_with(SIZE, 4 * SIZE, kind);
+                bind_color_target(&mut frame.channel, &frame.ram, TARGET, SIZE, SIZE);
+                frame.method(0x808, SIZE * bytes);
+                frame.method(0x810, format);
+                // All of the target but its unused field, then a corner.
+                for (i, value) in [0.25f32, 0.625, 0.75, 0.5].into_iter().enumerate() {
+                    frame.method(0x0d80 + 4 * i as u32, value.to_bits());
+                }
+                frame.method(0x19d0, 0x7 << 2);
+                frame.program(1, 0, &vs);
+                // Alpha 0, over everything: the field holds it.
+                let ps = |color: [f32; 4]| {
+                    let [r, g, b, a] = color;
+                    let code = [
+                        0,
+                        mov(0, r),
+                        mov(1, g),
+                        mov(2, b),
+                        0,
+                        mov(3, a),
+                        0xe300_0000_0007_000f, // EXIT
+                        0xe240_0fff_ff07_000f, // BRA to itself
+                    ];
+                    program_bytes(0x1402, &[(0x48, 15)], &code)
+                };
+                if let Some((source, destination)) = factors {
+                    frame.program(5, 0x800, &ps([0.125, 0.25, 0.375, 0.0]));
+                    cover(&mut frame, 12);
+                    for (offset, value) in [
+                        (0x1360, 1),
+                        (0x1e00, 1),
+                        (0x1e04, 0x8006),
+                        (0x1e08, source),
+                        (0x1e0c, destination),
+                        (0x1e10, 0x8006),
+                        (0x1e14, source),
+                        (0x1e18, destination),
+                    ] {
+                        frame.method(offset, value);
+                    }
+                    frame.program(5, 0xa00, &ps([0.75, 0.625, 0.25, 0.5]));
+                    cover(&mut frame, 12);
+                }
+                frame.channel.flush(&frame.ram).unwrap();
+                frame.channel.idle(&frame.ram).unwrap();
+                if let Some(metal) = &frame.channel.hooks.metal {
+                    assert_eq!(metal.fallbacks().1, vec![], "{format:#x} {factors:x?}");
+                }
+                let mut held = frame.ram.bytes(TARGET, (SIZE * SIZE * bytes) as usize);
+                // What a blend of alpha leaves in the unused field is
+                // unspecified.
+                let texel = bytes as usize;
+                if factors.is_some() {
+                    held.chunks_mut(texel).for_each(|t| t[texel / 4 * 3..].fill(0));
+                }
+                held
+            });
+            assert!(
+                frames[0] == frames[1],
+                "{format:#x} {factors:x?}: {:x?} and {:x?}",
+                &frames[0][..16],
+                &frames[1][..16]
+            );
+        }
+    }
+}
+
+mod depth_compare;
 mod lines;
 mod residents;
+mod viewport;
+mod write_backs;

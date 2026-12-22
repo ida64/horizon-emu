@@ -118,8 +118,8 @@
 //! why, its increments are never counted, and the next THI access
 //! refuses. No fence completes for work not done.
 
-mod h264;
-mod videotoolbox;
+pub(crate) mod h264;
+pub(crate) mod videotoolbox;
 
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
@@ -802,6 +802,13 @@ impl Engine for Nvenc {
 /// (`h264::rewrite`), which the driver's decoder takes as it is. Saved by
 /// its host, the [`HostFalcon`](super::falcon_host::HostFalcon).
 impl Snapshot for Nvenc {
+    /// Waits for the encoding thread to empty the queue, which it does
+    /// whether or not guest time runs.
+    fn quiesce(&self) -> Result<(), SnapshotError> {
+        self.drain();
+        Ok(())
+    }
+
     fn save(&self) -> Result<Vec<u8>, SnapshotError> {
         self.drain();
         encode(&*self.shared.state.lock().unwrap())
